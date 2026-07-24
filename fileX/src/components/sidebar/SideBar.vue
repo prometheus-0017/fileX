@@ -1,0 +1,153 @@
+<script setup lang="ts">
+import { ref } from 'vue'
+import type { DriveInfo } from '../../types'
+
+defineProps<{
+  drives: DriveInfo[]
+}>()
+
+const emit = defineEmits<{
+  navigate: [path: string]
+}>()
+
+const quickAccess = [
+  { name: 'Desktop', path: 'C:\\Users\\user\\Desktop', icon: '🖥' },
+  { name: 'Downloads', path: 'C:\\Users\\user\\Downloads', icon: '📥' },
+  { name: 'Documents', path: 'C:\\Users\\user\\Documents', icon: '📄' },
+  { name: 'Pictures', path: 'C:\\Users\\user\\Pictures', icon: '🖼' },
+  { name: 'Music', path: 'C:\\Users\\user\\Music', icon: '🎵' },
+  { name: 'Videos', path: 'C:\\Users\\user\\Videos', icon: '🎬' },
+]
+
+function formatSize(bytes: number): string {
+  if (bytes === 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const i = Math.floor(Math.log(bytes) / Math.log(1024))
+  return (bytes / Math.pow(1024, i)).toFixed(1) + ' ' + units[i]
+}
+</script>
+
+<template>
+  <div class="sidebar">
+    <div class="sidebar-section">
+      <div class="section-title">Quick Access</div>
+      <div
+        v-for="item in quickAccess"
+        :key="item.path"
+        class="sidebar-item"
+        @click="emit('navigate', item.path)"
+      >
+        <span class="item-icon">{{ item.icon }}</span>
+        <span class="item-name">{{ item.name }}</span>
+      </div>
+    </div>
+
+    <div class="sidebar-section">
+      <div class="section-title">This PC</div>
+      <div
+        v-for="drive in drives"
+        :key="drive.letter"
+        class="sidebar-item drive-item"
+        @click="emit('navigate', drive.mountpoint)"
+      >
+        <span class="item-icon">💾</span>
+        <div class="drive-info">
+          <span class="item-name">{{ drive.label || drive.letter }}</span>
+          <div class="drive-bar">
+            <div
+              class="drive-bar-fill"
+              :style="{ width: drive.percent + '%' }"
+            ></div>
+          </div>
+          <span class="drive-space">{{ formatSize(drive.free) }} free of {{ formatSize(drive.total) }}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.sidebar {
+  width: 220px;
+  background: #252526;
+  border-right: 1px solid #3e3e3e;
+  overflow-y: auto;
+  padding: 8px 0;
+  flex-shrink: 0;
+}
+
+.sidebar-section {
+  margin-bottom: 12px;
+}
+
+.section-title {
+  padding: 4px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #888;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.sidebar-item {
+  display: flex;
+  align-items: center;
+  padding: 6px 16px;
+  cursor: pointer;
+  gap: 8px;
+  transition: background 0.1s;
+}
+.sidebar-item:hover {
+  background: #2a2d2e;
+}
+.sidebar-item:active {
+  background: #37373d;
+}
+
+.item-icon {
+  font-size: 16px;
+  width: 20px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.item-name {
+  font-size: 13px;
+  color: #ccc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drive-item {
+  align-items: flex-start;
+}
+
+.drive-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.drive-bar {
+  height: 4px;
+  background: #3e3e3e;
+  border-radius: 2px;
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.drive-bar-fill {
+  height: 100%;
+  background: #0078d4;
+  border-radius: 2px;
+  transition: width 0.3s;
+}
+
+.drive-space {
+  font-size: 11px;
+  color: #888;
+}
+</style>

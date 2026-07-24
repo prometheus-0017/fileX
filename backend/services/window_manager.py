@@ -1,0 +1,115 @@
+"""
+Window Manager - Window management with pre-warming for FileX.
+Handles creating, showing, and pooling pywebview windows.
+"""
+import threading
+import time
+from typing import Optional, Callable
+
+import webview
+
+
+class WindowManager:
+    """Manage pywebview windows with pre-warming."""
+
+    def __init__(self, url: str):
+        """
+        Args:
+            url: URL to load in windows (Vite dev server or built frontend)
+        """
+        self.url = url
+        self._windows: dict[str, webview.Window] = {}
+        self._prewarm_window: Optional[webview.Window] = None
+        self._prewarm_ready = False
+        self._lock = threading.Lock()
+        self._window_counter = 0
+        self._on_window_close_callbacks: list[Callable] = []
+
+    def _next_window_id(self) -> str:
+        self._window_counter += 1
+        return f'filex-{self._window_counter}'
+
+    def create_window(self, hidden: bool = False) -> webview.Window:
+        """Create a new window."""
+        window_id = self._next_window_id()
+        
+        window = webview.create_window(
+            title='FileX',
+            url=self.url,
+            width=1200,
+            height=800,
+            min_size=(600, 400),
+            hidden=hidden,
+            resizable=True,
+            text_select=True,
+        )
+        
+        self._windows[window_id] = window
+        
+        # Register close event
+        window.events.closed += lambda: self._on_window_closed(window_id)
+        
+        return window
+
+    def _on_window_closed(self, window_id: str):
+        """Handle window close event."""
+        with self._lock:
+            if window_id in self._windows:
+                del self._windows[window_id]
+
+    def prewarm_next(self):
+        """Pre-warm a hidden window for fast opening."""
+        with self._lock:
+            if self._prewarm_window is not None:
+                return  # Already pre-warming
+        
+        window_id = self._next_window_id()
+        
+        # Create hidden window
+        window = webview.create_window(
+            title='FileX (pre-warming)',
+            url=self.url,
+            width=1200,
+            height=800,
+            hidden=True,
+            resizable=True,
+        )
+        
+        self._prewarm_window = window
+        self._windows[window_id] = window
+        
+        # Mark as ready after a short delay (allows frontend to initialize)
+        def mark_ready():
+            time.sleep(2)  # Wait for frontend to load
+            with self._lock:
+                self._prewarm_ready = True
+        
+        threading.Thread(target=mark_ready, daemon=True).start()
+
+    def show_prewarm_window(self) -> bool:
+        """
+        Show the pre-warmed window and create a new pre-warmed one.
+        Returns True if a pre-warmed window was shown.
+        """
+        with self._lock:
+            prewarm = self._prewarm_window
+            ready = self._prewarm_ready
+            self._prewarm_window = None
+            self._prewarm_ready = False
+        
+        if prewarm and ready:
+            # Show the pre-warmed window
+            try:
+                prewarm.show()
+            except Exception:
+                pass
+            
+            # Create a new pre-warmed window for next time
+            self.prewarm_next()
+            return True
+        
+        return False
+
+    def get_active_count(self) -> int:
+        """Get number of active windows."""
+        return len(self._windows)
