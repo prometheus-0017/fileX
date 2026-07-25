@@ -72,10 +72,10 @@ export const fileApi = {
     })
   },
 
-  mkfile(parent: string, name: string = 'New File.txt') {
+  mkfile(parent: string, name: string = 'New File.txt', content: string = '') {
     return request<{ path: string; name: string }>('/files/mkfile', {
       method: 'POST',
-      body: JSON.stringify({ parent, name }),
+      body: JSON.stringify({ parent, name, content }),
     })
   },
 }
@@ -121,6 +121,20 @@ export const shellApi = {
       body: JSON.stringify({ path }),
     })
   },
+
+  autocomplete(query: string, cwd: string): Promise<{ suggestions: string[] }> {
+    return request<{ suggestions: string[] }>('/shell/autocomplete', {
+      method: 'POST',
+      body: JSON.stringify({ query, cwd }),
+    })
+  },
+
+  checkPath(path: string): Promise<{ isDir: boolean; normalized: string }> {
+    return request<{ isDir: boolean; normalized: string }>('/shell/check-path', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    })
+  },
 }
 
 // ---- Desktop API ----
@@ -161,6 +175,21 @@ export const desktopApi = {
     return request(`/desktop/${encodeURIComponent(folder)}/rename`, {
       method: 'PUT',
       body: JSON.stringify({ name }),
+    })
+  },
+
+  getDefaultFolder(): Promise<{ folder: string }> {
+    return request<{ folder: string }>('/desktop/default-folder')
+  },
+
+  getGridConfig(): Promise<import('../types').GridConfig> {
+    return request<import('../types').GridConfig>('/desktop/grid')
+  },
+
+  cloneDesktop(source: string, target: string, name?: string): Promise<{ status: string; folder: string; name: string }> {
+    return request<{ status: string; folder: string; name: string }>('/desktop/clone', {
+      method: 'POST',
+      body: JSON.stringify({ source, target, name }),
     })
   },
 }

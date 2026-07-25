@@ -141,12 +141,13 @@ def make_file():
     data = request.get_json()
     parent = data.get('parent', '')
     name = data.get('name', 'New File.txt')
+    content = data.get('content', '')
     
     if not parent:
         return jsonify({'error': 'parent is required'}), 400
     
     try:
-        result = file_svc.create_file(parent, name)
+        result = file_svc.create_file(parent, name, content)
         return jsonify(result)
     except Exception as e:
         return jsonify({'error': str(e)}), 500

@@ -27,6 +27,20 @@ const containerRef = ref<HTMLElement>()
 const renamingItem = ref<string | null>(null)
 const renameValue = ref('')
 
+// Watch for pendingRenamePath from store
+watch(() => fileStore.pendingRenamePath, (newPath) => {
+  if (newPath) {
+    // Find the item in the list
+    const item = props.items.find(i => i.path === newPath)
+    if (item) {
+      renamingItem.value = newPath
+      renameValue.value = item.name
+      // Clear the pending rename
+      fileStore.pendingRenamePath = null
+    }
+  }
+})
+
 // Format file size
 function formatSize(bytes: number): string {
   if (bytes === 0) return ''

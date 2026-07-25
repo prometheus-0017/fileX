@@ -352,8 +352,8 @@ class FileService:
         os.makedirs(path)
         return {'path': path, 'name': name}
 
-    def create_file(self, parent: str, name: str) -> dict:
-        """Create a new empty file."""
+    def create_file(self, parent: str, name: str, content: str = '') -> dict:
+        """Create a new file with optional content."""
         parent = os.path.normpath(parent)
         path = os.path.join(parent, name)
         
@@ -365,5 +365,6 @@ class FileService:
                 path = os.path.join(parent, name)
                 counter += 1
         
-        Path(path).touch()
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(content)
         return {'path': path, 'name': name}

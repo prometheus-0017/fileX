@@ -1,9 +1,11 @@
 """
 Desktop Service - Desktop layout persistence with folder-based management.
 Each desktop is associated with a folder path, storing layout data.
+Grid: 10 columns x 21 rows. Icons can be freely positioned on any grid cell.
 """
 import os
 import json
+import shutil
 from typing import Optional
 from pathlib import Path
 
@@ -11,6 +13,15 @@ from pathlib import Path
 # Default storage location
 DATA_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'FileX')
 CONFIG_FILE = 'desktops.json'
+
+# Grid dimensions: 21 columns (width) x 10 rows (height)
+GRID_COLS = 21
+GRID_ROWS = 10
+
+
+def get_default_desktop_folder() -> str:
+    """Get the default Windows Desktop folder for the current user."""
+    return os.path.join(os.environ.get('USERPROFILE', os.path.expanduser('~')), 'Desktop')
 
 
 class DesktopService:
@@ -73,7 +84,10 @@ class DesktopService:
         """
         Set the current desktop to a folder.
         Creates a new desktop entry if it doesn't exist.
+        If folder is empty/None, defaults to Windows Desktop.
         """
+        if not folder:
+            folder = get_default_desktop_folder()
         folder = self._normalize_folder(folder)
         self._current_folder = folder
         
@@ -91,28 +105,109 @@ class DesktopService:
     def load_layout(self, folder: str) -> dict:
         """
         Load desktop layout for a folder.
+        Reads actual files from the folder and merges with saved layout data.
+        Files without saved positions get auto-placed in empty grid cells.
         
         Returns:
             {
                 'folder': str,
                 'name': str,
                 'items': [
-                    {'id': str, 'path': str, 'x': int, 'y': int, 'icon': str|None},
+                    {'id': str, 'path': str, 'name': str, 'is_dir': bool,
+                     'x': int, 'y': int, 'grid_x': int, 'grid_y': int},
                     ...
-                ]
+                ],
+                'grid_cols': int,
+                'grid_rows': int
             }
         """
         folder = self._normalize_folder(folder)
         
-        if folder in self._desktops:
-            return self._desktops[folder].copy()
+        # Load saved layout (may have position data)
+        saved = self._desktops.get(folder, {})
+        saved_items = {item['path']: item for item in saved.get('items', []) if item.get('path')}
         
-        # Return default empty layout
+        # Read actual folder contents
+        real_items = []
+        if os.path.isdir(folder):
+            try:
+                for entry_name in os.listdir(folder):
+                    entry_path = os.path.join(folder, entry_name)
+                    # Normalize path as id
+                    norm_path = os.path.normpath(entry_path)
+                    is_dir = os.path.isdir(entry_path)
+                    # Skip hidden/system files that start with $
+                    if entry_name.startswith('$'):
+                        continue
+                    real_items.append({
+                        'id': norm_path,
+                        'path': norm_path,
+                        'name': entry_name,
+                        'is_dir': is_dir,
+                    })
+            except PermissionError:
+                pass
+        
+        # Build occupied grid cells set
+        occupied = set()
+        merged_items = []
+        
+        for item in real_items:
+            norm_path = item['path']
+            if norm_path in saved_items:
+                # Use saved position
+                saved_item = saved_items[norm_path]
+                gx = saved_item.get('grid_x', 0)
+                gy = saved_item.get('grid_y', 0)
+                merged_items.append({
+                    'id': item['id'],
+                    'path': item['path'],
+                    'name': item['name'],
+                    'is_dir': item['is_dir'],
+                    'grid_x': gx,
+                    'grid_y': gy,
+                    'x': gx * 80,
+                    'y': gy * 90,
+                })
+                occupied.add((gx, gy))
+            else:
+                # New file — will auto-place later
+                merged_items.append({
+                    'id': item['id'],
+                    'path': item['path'],
+                    'name': item['name'],
+                    'is_dir': item['is_dir'],
+                    'grid_x': -1,
+                    'grid_y': -1,
+                    'x': -1,
+                    'y': -1,
+                })
+        
+        # Auto-place items without positions
+        for item in merged_items:
+            if item['grid_x'] == -1:
+                gx, gy = self._find_empty_cell(occupied)
+                item['grid_x'] = gx
+                item['grid_y'] = gy
+                item['x'] = gx * 80
+                item['y'] = gy * 90
+                occupied.add((gx, gy))
+        
         return {
             'folder': folder,
-            'name': os.path.basename(folder) or folder,
-            'items': [],
+            'name': saved.get('name', os.path.basename(folder) or folder),
+            'items': merged_items,
+            'grid_cols': GRID_COLS,
+            'grid_rows': GRID_ROWS,
         }
+
+    def _find_empty_cell(self, occupied: set) -> tuple:
+        """Find the first empty grid cell (column-major order: top-to-bottom, left-to-right)."""
+        for col in range(GRID_COLS):
+            for row in range(GRID_ROWS):
+                if (col, row) not in occupied:
+                    return (col, row)
+        return (0, 0)  # fallback
 
     def save_layout(self, folder: str, data: dict) -> dict:
         """
@@ -164,3 +259,68 @@ class DesktopService:
             return {'status': 'ok', 'folder': folder}
         else:
             raise FileNotFoundError(f"Desktop not found: {folder}")
+
+    def clone_desktop(self, source_folder: str, target_folder: str, name: Optional[str] = None) -> dict:
+        """
+        Clone a desktop: create a new folder with symlinks to all files
+        in the original folder, and copy the layout data.
+        
+        Args:
+            source_folder: The source desktop folder path
+            target_folder: The new folder path to create
+            name: Optional name for the cloned desktop
+        
+        Returns:
+            {'status': 'ok', 'folder': str, 'name': str}
+        """
+        source_folder = self._normalize_folder(source_folder)
+        target_folder = self._normalize_folder(target_folder)
+        
+        if not os.path.isdir(source_folder):
+            raise FileNotFoundError(f"Source folder not found: {source_folder}")
+        
+        if os.path.exists(target_folder):
+            raise FileExistsError(f"Target folder already exists: {target_folder}")
+        
+        # Create the target folder
+        os.makedirs(target_folder, exist_ok=True)
+        
+        # Create symlinks for each item in the source folder
+        for item_name in os.listdir(source_folder):
+            src_path = os.path.join(source_folder, item_name)
+            dst_path = os.path.join(target_folder, item_name)
+            
+            try:
+                if os.path.isdir(src_path):
+                    os.symlink(src_path, dst_path, target_is_directory=True)
+                else:
+                    os.symlink(src_path, dst_path)
+            except OSError:
+                # Fallback: if symlink fails (e.g. no permission), copy the file
+                if os.path.isdir(src_path):
+                    shutil.copytree(src_path, dst_path, symlinks=True)
+                else:
+                    shutil.copy2(src_path, dst_path)
+        
+        # Copy layout data from source
+        source_layout = self.load_layout(source_folder)
+        clone_name = name or f"{source_layout.get('name', os.path.basename(source_folder))} (Clone)"
+        
+        # Adjust paths in cloned layout items to point to new folder
+        cloned_items = []
+        for item in source_layout.get('items', []):
+            cloned_item = item.copy()
+            # Update path to point to cloned folder
+            old_path = cloned_item.get('path', '')
+            if old_path.startswith(source_folder):
+                cloned_item['path'] = old_path.replace(source_folder, target_folder, 1)
+            cloned_items.append(cloned_item)
+        
+        self._desktops[target_folder] = {
+            'folder': target_folder,
+            'name': clone_name,
+            'items': cloned_items,
+        }
+        self._save_config()
+        
+        return {'status': 'ok', 'folder': target_folder, 'name': clone_name}

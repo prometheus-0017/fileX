@@ -64,3 +64,38 @@ def open_file():
         return jsonify({'error': str(e)}), 404
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+@shell_bp.route('/shell/autocomplete', methods=['POST'])
+def autocomplete():
+    """Get autocomplete suggestions for command input."""
+    data = request.get_json()
+    query = data.get('query', '')
+    cwd = data.get('cwd', '')
+    
+    if not cwd:
+        return jsonify({'error': 'cwd is required'}), 400
+    
+    try:
+        result = shell_svc.get_autocomplete_suggestions(query, cwd)
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@shell_bp.route('/shell/check-path', methods=['POST'])
+def check_path():
+    """Check if a path is a valid directory."""
+    import os
+    data = request.get_json()
+    path = data.get('path', '')
+    
+    if not path:
+        return jsonify({'isDir': False})
+    
+    try:
+        normalized = os.path.normpath(path)
+        is_dir = os.path.isdir(normalized)
+        return jsonify({'isDir': is_dir, 'normalized': normalized})
+    except Exception:
+        return jsonify({'isDir': False})

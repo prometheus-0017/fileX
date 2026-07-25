@@ -35,7 +35,7 @@ def create_app() -> Flask:
     app.register_blueprint(shell_bp, url_prefix='/api')
     
     # Desktop API (inline for simplicity)
-    from services.desktop_service import DesktopService
+    from services.desktop_service import DesktopService, get_default_desktop_folder, GRID_COLS, GRID_ROWS
     desktop_svc = DesktopService()
     
     @app.route('/api/desktops', methods=['GET'])
@@ -59,6 +59,37 @@ def create_app() -> Flask:
             return jsonify({'error': 'folder is required'}), 400
         result = desktop_svc.set_current_desktop(folder)
         return jsonify(result)
+
+    # --- Specific routes MUST be registered before the <path:folder> catch-all ---
+    @app.route('/api/desktop/default-folder', methods=['GET'])
+    def get_default_desktop_folder_api():
+        from flask import jsonify
+        return jsonify({'folder': get_default_desktop_folder()})
+
+    @app.route('/api/desktop/grid', methods=['GET'])
+    def get_grid_config():
+        from flask import jsonify
+        return jsonify({'cols': GRID_COLS, 'rows': GRID_ROWS})
+
+    @app.route('/api/desktop/clone', methods=['POST'])
+    def clone_desktop():
+        from flask import request, jsonify
+        data = request.get_json()
+        source = data.get('source', '')
+        target = data.get('target', '')
+        name = data.get('name', None)
+        if not source or not target:
+            return jsonify({'error': 'source and target are required'}), 400
+        try:
+            result = desktop_svc.clone_desktop(source, target, name)
+            return jsonify(result)
+        except FileNotFoundError as e:
+            return jsonify({'error': str(e)}), 404
+        except FileExistsError as e:
+            return jsonify({'error': str(e)}), 409
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
+    # --- End specific routes ---
     
     @app.route('/api/desktop/<path:folder>', methods=['GET'])
     def get_desktop(folder):

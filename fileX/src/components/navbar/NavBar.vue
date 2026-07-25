@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref, watch, nextTick } from 'vue'
 import type { PathPart } from '../../types'
+import { shellApi } from '../../api'
 
 const props = defineProps<{
   path: string
@@ -16,36 +17,159 @@ const emit = defineEmits<{
   desktop: []
   filter: [text: string]
   command: [cmd: string]
+  'new-file': []
 }>()
 
-const showPathInput = ref(false)
-const pathInput = ref('')
-const filterInput = ref(props.filterText)
-const commandInput = ref('')
-const showCommandInput = ref(false)
+// Address bar edit mode
+const isEditing = ref(false)
+const inputText = ref('')
+const inputRef = ref<HTMLInputElement | null>(null)
 
+// Autocomplete
+const suggestions = ref<string[]>([])
+const selectedSuggestionIndex = ref(-1)
+const showSuggestions = ref(false)
+let autocompleteTimeout: ReturnType<typeof setTimeout> | null = null
+
+const filterInput = ref(props.filterText)
 watch(() => props.filterText, (val) => { filterInput.value = val })
 
-function togglePathInput() {
-  showPathInput.value = !showPathInput.value
-  if (showPathInput.value) {
-    pathInput.value = props.path
+// Enter address bar edit mode
+function enterEditMode() {
+  isEditing.value = true
+  inputText.value = props.path
+  suggestions.value = []
+  showSuggestions.value = false
+  selectedSuggestionIndex.value = -1
+  nextTick(() => {
+    inputRef.value?.focus()
+    inputRef.value?.select()
+  })
+}
+
+// Exit edit mode
+function exitEditMode() {
+  isEditing.value = false
+  showSuggestions.value = false
+  suggestions.value = []
+  selectedSuggestionIndex.value = -1
+}
+
+// Handle input changes - trigger autocomplete
+function onInput() {
+  const query = inputText.value
+  
+  // Clear previous timeout
+  if (autocompleteTimeout) {
+    clearTimeout(autocompleteTimeout)
+  }
+  
+  if (!query.trim()) {
+    suggestions.value = []
+    showSuggestions.value = false
+    selectedSuggestionIndex.value = -1
+    return
+  }
+  
+  // Debounce autocomplete requests
+  autocompleteTimeout = setTimeout(async () => {
+    try {
+      const result = await shellApi.autocomplete(query, props.path)
+      suggestions.value = result.suggestions
+      showSuggestions.value = suggestions.value.length > 0
+      selectedSuggestionIndex.value = -1
+    } catch (e) {
+      console.error('Autocomplete error:', e)
+      suggestions.value = []
+      showSuggestions.value = false
+    }
+  }, 150)
+}
+
+// Handle keyboard navigation
+function onKeydown(e: KeyboardEvent) {
+  // Handle autocomplete navigation
+  if (showSuggestions.value && suggestions.value.length > 0) {
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault()
+        selectedSuggestionIndex.value = Math.min(
+          selectedSuggestionIndex.value + 1,
+          suggestions.value.length - 1
+        )
+        return
+      case 'ArrowUp':
+        e.preventDefault()
+        selectedSuggestionIndex.value = Math.max(selectedSuggestionIndex.value - 1, -1)
+        return
+      case 'Tab':
+        e.preventDefault()
+        if (selectedSuggestionIndex.value >= 0) {
+          applySuggestion(suggestions.value[selectedSuggestionIndex.value])
+        } else if (suggestions.value.length > 0) {
+          applySuggestion(suggestions.value[0])
+        }
+        return
+    }
+  }
+  
+  // Handle Enter and Escape
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    if (showSuggestions.value && selectedSuggestionIndex.value >= 0) {
+      applySuggestion(suggestions.value[selectedSuggestionIndex.value])
+    } else {
+      submitInput()
+    }
+  } else if (e.key === 'Escape') {
+    e.preventDefault()
+    exitEditMode()
   }
 }
 
-function submitPathInput() {
-  if (pathInput.value.trim()) {
-    emit('navigate', pathInput.value.trim())
-    showPathInput.value = false
+// Submit input - check if path or command
+async function submitInput() {
+  const text = inputText.value.trim()
+  if (!text) {
+    exitEditMode()
+    return
   }
+  
+  // Check if it's a valid directory path
+  try {
+    const result = await shellApi.checkPath(text)
+    if (result.isDir) {
+      // It's a valid directory, navigate to it
+      emit('navigate', result.normalized)
+      exitEditMode()
+      return
+    }
+  } catch (e) {
+    // Path check failed, treat as command
+  }
+  
+  // Not a valid directory, execute as command
+  emit('command', text)
+  exitEditMode()
 }
 
-function submitCommand() {
-  if (commandInput.value.trim()) {
-    emit('command', commandInput.value.trim())
-    commandInput.value = ''
-    showCommandInput.value = false
+// Apply autocomplete suggestion
+function applySuggestion(suggestion: string) {
+  const parts = inputText.value.trim().split(/\s+/)
+  if (parts.length === 0) {
+    inputText.value = suggestion
+  } else {
+    parts[parts.length - 1] = suggestion
+    inputText.value = parts.join(' ')
   }
+  showSuggestions.value = false
+  selectedSuggestionIndex.value = -1
+  inputRef.value?.focus()
+}
+
+// Click on suggestion
+function clickSuggestion(suggestion: string) {
+  applySuggestion(suggestion)
 }
 
 function copyPath() {
@@ -74,29 +198,56 @@ function onFilterInput() {
       </button>
     </div>
 
-    <div class="address-bar" v-if="!showPathInput" @click="togglePathInput" @contextmenu.prevent="copyPath">
-      <div class="breadcrumb">
-        <span
-          v-for="(part, idx) in pathParts"
-          :key="part.path"
-          class="breadcrumb-item"
-          @click.stop="emit('navigate', part.path)"
-        >
-          <span v-if="idx > 0" class="separator">›</span>
-          <span class="part-name">{{ part.name }}</span>
-        </span>
+    <!-- Address bar with unified input -->
+    <div class="address-bar-wrapper">
+      <!-- Normal breadcrumb view -->
+      <div 
+        v-if="!isEditing" 
+        class="address-bar" 
+        @click="enterEditMode"
+        @contextmenu.prevent="copyPath"
+      >
+        <div class="breadcrumb">
+          <span
+            v-for="(part, idx) in pathParts"
+            :key="part.path"
+            class="breadcrumb-item"
+            @click.stop="emit('navigate', part.path)"
+          >
+            <span v-if="idx > 0" class="separator">›</span>
+            <span class="part-name">{{ part.name }}</span>
+          </span>
+        </div>
+      </div>
+      
+      <!-- Edit mode with autocomplete -->
+      <div v-else class="input-wrapper">
+        <input
+          ref="inputRef"
+          class="unified-input"
+          v-model="inputText"
+          @input="onInput"
+          @keydown="onKeydown"
+          @blur="exitEditMode"
+          placeholder="Enter path or command..."
+          spellcheck="false"
+        />
+        
+        <!-- Autocomplete dropdown -->
+        <div v-if="showSuggestions && suggestions.length > 0" class="autocomplete-dropdown">
+          <div
+            v-for="(suggestion, idx) in suggestions"
+            :key="idx"
+            class="autocomplete-item"
+            :class="{ selected: idx === selectedSuggestionIndex }"
+            @mousedown.prevent="clickSuggestion(suggestion)"
+            @mouseenter="selectedSuggestionIndex = idx"
+          >
+            {{ suggestion }}
+          </div>
+        </div>
       </div>
     </div>
-    <input
-      v-else
-      class="path-input"
-      v-model="pathInput"
-      @keydown.enter="submitPathInput"
-      @keydown.escape="showPathInput = false"
-      @blur="showPathInput = false"
-      ref="pathInputEl"
-      spellcheck="false"
-    />
 
     <div class="search-box">
       <svg class="search-icon" width="14" height="14" viewBox="0 0 16 16">
@@ -112,22 +263,11 @@ function onFilterInput() {
       />
     </div>
 
-    <div class="command-box" v-if="showCommandInput">
-      <input
-        class="command-input"
-        v-model="commandInput"
-        @keydown.enter="submitCommand"
-        @keydown.escape="showCommandInput = false"
-        placeholder="Type command..."
-        spellcheck="false"
-      />
-    </div>
-    <button
-      class="cmd-btn"
-      title="Run command (Ctrl+T)"
-      @click="showCommandInput = !showCommandInput"
-    >
-      <svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 3l5 5-5 5M8 13h6" stroke="currentColor" stroke-width="1.3" fill="none"/></svg>
+    <!-- New file button -->
+    <button class="nav-btn add-btn" title="New file" @click="emit('new-file')">
+      <svg width="16" height="16" viewBox="0 0 16 16">
+        <path d="M8 2v12M2 8h12" stroke="currentColor" stroke-width="1.5" fill="none"/>
+      </svg>
     </button>
   </div>
 </template>
@@ -163,14 +303,18 @@ function onFilterInput() {
   color: #fff;
 }
 
-.address-bar {
+.address-bar-wrapper {
   flex: 1;
+  position: relative;
+  min-width: 0;
+}
+
+.address-bar {
   background: #1e1e1e;
   border: 1px solid #3e3e3e;
   border-radius: 4px;
   padding: 4px 8px;
   cursor: text;
-  min-width: 0;
   overflow: hidden;
 }
 .address-bar:hover {
@@ -206,8 +350,13 @@ function onFilterInput() {
   font-size: 13px;
 }
 
-.path-input {
-  flex: 1;
+.input-wrapper {
+  position: relative;
+  width: 100%;
+}
+
+.unified-input {
+  width: 100%;
   background: #1e1e1e;
   border: 1px solid #0078d4;
   border-radius: 4px;
@@ -215,6 +364,35 @@ function onFilterInput() {
   color: #ccc;
   font-size: 13px;
   outline: none;
+}
+
+.autocomplete-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  margin-top: 2px;
+  background: #252526;
+  border: 1px solid #3e3e3e;
+  border-radius: 4px;
+  max-height: 300px;
+  overflow-y: auto;
+  z-index: 1000;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
+}
+
+.autocomplete-item {
+  padding: 6px 10px;
+  cursor: pointer;
+  font-size: 13px;
+  color: #ccc;
+  font-family: 'Consolas', 'Courier New', monospace;
+}
+
+.autocomplete-item:hover,
+.autocomplete-item.selected {
+  background: #094771;
+  color: #fff;
 }
 
 .search-box {
@@ -243,36 +421,5 @@ function onFilterInput() {
   outline: none;
   width: 100%;
   padding: 2px 4px;
-}
-
-.command-box {
-  display: flex;
-  flex: 1;
-}
-
-.command-input {
-  width: 100%;
-  background: #1e1e1e;
-  border: 1px solid #0078d4;
-  border-radius: 4px;
-  padding: 4px 8px;
-  color: #ccc;
-  font-size: 13px;
-  outline: none;
-}
-
-.cmd-btn {
-  background: none;
-  border: none;
-  color: #aaa;
-  cursor: pointer;
-  padding: 4px 6px;
-  border-radius: 3px;
-  display: flex;
-  align-items: center;
-}
-.cmd-btn:hover {
-  background: #3e3e3e;
-  color: #fff;
 }
 </style>

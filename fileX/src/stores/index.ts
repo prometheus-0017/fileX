@@ -15,6 +15,7 @@ export const useFileStore = defineStore('file', () => {
   const filterText = ref('')
   const loading = ref(false)
   const clipboard = ref<{ paths: string[]; operation: 'copy' | 'cut' }>({ paths: [], operation: 'copy' })
+  const pendingRenamePath = ref<string | null>(null)
 
   // Reload icons when view mode changes (different icon size needed)
   watch(viewMode, () => {
@@ -182,16 +183,20 @@ export const useFileStore = defineStore('file', () => {
     return result
   }
 
-  async function createFile(name?: string) {
-    const result = await fileApi.mkfile(currentPath.value, name || 'New File.txt')
+  async function createFile(name?: string, content?: string) {
+    const result = await fileApi.mkfile(currentPath.value, name || 'New File.txt', content || '')
     refresh()
+    // Set pending rename after refresh
+    setTimeout(() => {
+      pendingRenamePath.value = result.path
+    }, 100)
     return result
   }
 
   return {
     currentPath, items, selectedPaths, selectedItems, viewMode,
     sortOption, foldersFirst, filterText, loading, clipboard,
-    parentPath, pathParts,
+    parentPath, pathParts, pendingRenamePath,
     navigateTo, refresh, loadIcons, toggleSelect, selectAll, clearSelection,
     setSort, setFoldersFirst, setFilter,
     deleteSelected, copySelected, cutSelected, pasteToCurrentDir,
@@ -249,6 +254,7 @@ export const useDesktopStore = defineStore('desktop', () => {
   const desktops = ref<DesktopInfo[]>([])
   const currentLayout = ref<DesktopLayout | null>(null)
   const currentFolder = ref<string | null>(null)
+  const gridConfig = ref<{ cols: number; rows: number }>({ cols: 10, rows: 21 })
 
   async function loadDesktops() {
     try {
@@ -258,15 +264,27 @@ export const useDesktopStore = defineStore('desktop', () => {
     }
   }
 
+  async function loadGridConfig() {
+    try {
+      gridConfig.value = await desktopApi.getGridConfig()
+    } catch (e) {
+      console.error('Load grid config error:', e)
+    }
+  }
+
   async function loadCurrentDesktop() {
     try {
+      await loadGridConfig()
       const result = await desktopApi.getCurrentDesktop()
-      currentFolder.value = result.folder
-      if (result.folder) {
-        currentLayout.value = await desktopApi.getLayout(result.folder)
-      } else {
-        currentLayout.value = null
+      let folder = result.folder
+      if (!folder) {
+        // No desktop set, default to Windows Desktop
+        const defaultResult = await desktopApi.getDefaultFolder()
+        folder = defaultResult.folder
+        await desktopApi.setCurrentDesktop(folder)
       }
+      currentFolder.value = folder
+      currentLayout.value = await desktopApi.getLayout(folder)
     } catch (e) {
       console.error('Load current desktop error:', e)
     }
@@ -313,17 +331,63 @@ export const useDesktopStore = defineStore('desktop', () => {
     }
   }
 
-  function updateItemPosition(id: string, x: number, y: number) {
+  async function cloneDesktop(name?: string): Promise<{ folder: string; name: string } | null> {
+    if (!currentFolder.value) return null
+    try {
+      // Generate a target folder path: same parent as source, with suffix
+      const src = currentFolder.value
+      const parent = src.replace(/[\\/][^\\/]+$/, '')
+      const srcName = src.split(/[\\/]/).pop() || 'Desktop'
+      const targetName = `${srcName}_clone_${Date.now().toString(36)}`
+      const target = `${parent}\\${targetName}`
+      const result = await desktopApi.cloneDesktop(src, target, name)
+      await loadDesktops()
+      // Switch to the cloned desktop
+      await setCurrentDesktop(result.folder)
+      return { folder: result.folder, name: result.name }
+    } catch (e) {
+      console.error('Clone desktop error:', e)
+      return null
+    }
+  }
+
+  /**
+   * Update item position by grid coordinates.
+   * Snaps to grid cell and updates pixel position accordingly.
+   */
+  function updateItemPosition(id: string, gridX: number, gridY: number) {
+    if (!currentLayout.value) return
+    // Clamp to grid bounds
+    const gx = Math.max(0, Math.min(gridConfig.value.cols - 1, gridX))
+    const gy = Math.max(0, Math.min(gridConfig.value.rows - 1, gridY))
+    const item = currentLayout.value.items.find(i => i.id === id)
+    if (item) {
+      item.grid_x = gx
+      item.grid_y = gy
+    }
+  }
+
+  /**
+   * Update item pixel position (called during drag).
+   * Also updates grid coordinates by snapping.
+   */
+  function updateItemPixelPosition(id: string, px: number, py: number, cellW: number, cellH: number) {
     if (!currentLayout.value) return
     const item = currentLayout.value.items.find(i => i.id === id)
     if (item) {
-      item.x = x
-      item.y = y
+      item.x = px
+      item.y = py
+      // Snap to nearest grid cell
+      item.grid_x = Math.max(0, Math.min(gridConfig.value.cols - 1, Math.round(px / cellW)))
+      item.grid_y = Math.max(0, Math.min(gridConfig.value.rows - 1, Math.round(py / cellH)))
     }
   }
 
   function addItem(item: DesktopItem) {
     if (!currentLayout.value) return
+    // Auto-assign grid position if not set
+    if (item.grid_x === undefined) item.grid_x = 0
+    if (item.grid_y === undefined) item.grid_y = 0
     currentLayout.value.items.push(item)
   }
 
@@ -333,9 +397,9 @@ export const useDesktopStore = defineStore('desktop', () => {
   }
 
   return {
-    desktops, currentLayout, currentFolder,
+    desktops, currentLayout, currentFolder, gridConfig,
     loadDesktops, loadCurrentDesktop, setCurrentDesktop, saveLayout,
-    deleteDesktop, renameDesktop,
-    updateItemPosition, addItem, removeItem,
+    deleteDesktop, renameDesktop, cloneDesktop, loadGridConfig,
+    updateItemPosition, updateItemPixelPosition, addItem, removeItem,
   }
 })
