@@ -5,6 +5,7 @@ Main entry point: Flask app factory + pywebview startup
 import os
 import sys
 import threading
+import time
 import webview
 
 from flask import Flask
@@ -19,6 +20,7 @@ from api.files import files_bp
 from api.system import system_bp
 from api.shell import shell_bp
 from services.window_manager import WindowManager
+from hotkey.hotkey_hook import WinEHook
 
 
 def create_app() -> Flask:
@@ -178,8 +180,16 @@ def main():
     # Pre-warm next window for fast opening
     window_mgr.prewarm_next()
     
-    # Start pywebview event loop (blocking)
-    webview.start(debug=is_dev)
+    # Start Win+E hotkey hook (keyboard library uses its own internal thread)
+    hook = WinEHook(on_trigger=window_mgr.show_prewarm_window)
+    hook.start()
+    
+    # Start pywebview event loop on MAIN thread (blocking)
+    try:
+        webview.start(debug=is_dev)
+    finally:
+        hook.stop()
+        print("[FileX] 已退出。", flush=True)
 
 
 if __name__ == '__main__':
