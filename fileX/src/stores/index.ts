@@ -254,7 +254,19 @@ export const useDesktopStore = defineStore('desktop', () => {
   const desktops = ref<DesktopInfo[]>([])
   const currentLayout = ref<DesktopLayout | null>(null)
   const currentFolder = ref<string | null>(null)
-  const gridConfig = ref<{ cols: number; rows: number }>({ cols: 10, rows: 21 })
+  const gridConfig = ref<{ cols: number; rows: number }>({ cols: 25, rows: 10 })
+  const zoomLevel = ref(1.0)
+
+  // Load zoom level from localStorage on init
+  try {
+    const saved = localStorage.getItem('desktopZoom')
+    if (saved) zoomLevel.value = parseFloat(saved) || 1.0
+  } catch { /* ignore */ }
+
+  function setZoom(level: number) {
+    zoomLevel.value = Math.max(0.5, Math.min(2.0, level))
+    try { localStorage.setItem('desktopZoom', String(zoomLevel.value)) } catch { /* ignore */ }
+  }
 
   async function loadDesktops() {
     try {
@@ -272,7 +284,7 @@ export const useDesktopStore = defineStore('desktop', () => {
     }
   }
 
-  async function loadCurrentDesktop() {
+  async function loadCurrentDesktop(cellW?: number, cellH?: number) {
     try {
       await loadGridConfig()
       const result = await desktopApi.getCurrentDesktop()
@@ -284,7 +296,7 @@ export const useDesktopStore = defineStore('desktop', () => {
         await desktopApi.setCurrentDesktop(folder)
       }
       currentFolder.value = folder
-      currentLayout.value = await desktopApi.getLayout(folder)
+      currentLayout.value = await desktopApi.getLayout(folder, cellW, cellH)
     } catch (e) {
       console.error('Load current desktop error:', e)
     }
@@ -303,7 +315,11 @@ export const useDesktopStore = defineStore('desktop', () => {
 
   async function saveLayout() {
     if (!currentLayout.value || !currentFolder.value) return
-    await desktopApi.saveLayout(currentFolder.value, currentLayout.value)
+    try {
+      await desktopApi.saveLayout(currentFolder.value, currentLayout.value)
+    } catch (e) {
+      console.error('Save layout error:', e)
+    }
   }
 
   async function deleteDesktop(folder: string) {
@@ -391,15 +407,58 @@ export const useDesktopStore = defineStore('desktop', () => {
     currentLayout.value.items.push(item)
   }
 
+  async function refreshDesktop(cellW?: number, cellH?: number) {
+    if (!currentFolder.value) return
+    await loadGridConfig()
+    currentLayout.value = await desktopApi.getLayout(currentFolder.value, cellW, cellH)
+  }
+
+  async function syncDesktop(cellW?: number, cellH?: number) {
+    if (!currentFolder.value) return
+    try {
+      const result = await desktopApi.syncDesktop(currentFolder.value, cellW, cellH)
+      currentLayout.value = result
+    } catch (e) {
+      console.error('Sync desktop error:', e)
+      throw e
+    }
+  }
+
+  async function renameItem(path: string, newName: string) {
+    await fileApi.rename(path, newName)
+    await refreshDesktop()
+  }
+
+  async function deleteItem(path: string) {
+    await fileApi.delete([path])
+    await refreshDesktop()
+  }
+
+  async function createFile(name?: string, content?: string) {
+    if (!currentFolder.value) return
+    const result = await fileApi.mkfile(currentFolder.value, name || 'New File.txt', content || '')
+    await refreshDesktop()
+    return result
+  }
+
+  async function createFolder(name?: string) {
+    if (!currentFolder.value) return
+    const result = await fileApi.mkdir(currentFolder.value, name || 'New Folder')
+    await refreshDesktop()
+    return result
+  }
+
   function removeItem(id: string) {
     if (!currentLayout.value) return
     currentLayout.value.items = currentLayout.value.items.filter(i => i.id !== id)
   }
 
   return {
-    desktops, currentLayout, currentFolder, gridConfig,
+    desktops, currentLayout, currentFolder, gridConfig, zoomLevel,
     loadDesktops, loadCurrentDesktop, setCurrentDesktop, saveLayout,
     deleteDesktop, renameDesktop, cloneDesktop, loadGridConfig,
     updateItemPosition, updateItemPixelPosition, addItem, removeItem,
+    refreshDesktop, syncDesktop, renameItem, deleteItem, createFile, createFolder,
+    setZoom,
   }
 })

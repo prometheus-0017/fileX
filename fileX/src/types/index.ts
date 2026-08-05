@@ -28,8 +28,8 @@ export interface DesktopItem {
   is_dir: boolean
   x: number
   y: number
-  grid_x: number  // grid column (0-9)
-  grid_y: number  // grid row (0-20)
+  grid_x: number  // grid column (0-24)
+  grid_y: number  // grid row (0-9)
   icon?: string
 }
 

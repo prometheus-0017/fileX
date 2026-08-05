@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useFileStore } from '../../stores'
 import { shellApi } from '../../api'
 import type { FileItem, SortOption, ViewMode } from '../../types'
@@ -20,23 +20,34 @@ const emit = defineEmits<{
   sort: [field: SortOption['field']]
   'toggle-folders-first': [val: boolean]
   contextmenu: [event: MouseEvent, target: FileItem | null]
+  up: []
 }>()
 
 const fileStore = useFileStore()
 const containerRef = ref<HTMLElement>()
 const renamingItem = ref<string | null>(null)
 const renameValue = ref('')
+const renameInputRef = ref<HTMLInputElement | null>(null)
+function setRenameInputRef(el: any) {
+  renameInputRef.value = el as HTMLInputElement | null
+}
+
+// Type-ahead search state
+let typeAheadBuffer = ''
+let typeAheadTimer: ReturnType<typeof setTimeout> | null = null
 
 // Watch for pendingRenamePath from store
 watch(() => fileStore.pendingRenamePath, (newPath) => {
   if (newPath) {
-    // Find the item in the list
     const item = props.items.find(i => i.path === newPath)
     if (item) {
       renamingItem.value = newPath
       renameValue.value = item.name
-      // Clear the pending rename
       fileStore.pendingRenamePath = null
+      nextTick(() => {
+        renameInputRef.value?.focus()
+        renameInputRef.value?.select()
+      })
     }
   }
 })
@@ -85,6 +96,10 @@ function handleItemContextmenu(e: MouseEvent, item: FileItem) {
 
 // Keyboard shortcuts
 function handleKeydown(e: KeyboardEvent) {
+  // Don't intercept keys when focus is inside an input (e.g. rename input)
+  const target = e.target as HTMLElement
+  if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return
+
   // Ctrl+A: Select all
   if (e.ctrlKey && e.key === 'a') {
     e.preventDefault()
@@ -107,6 +122,10 @@ function handleKeydown(e: KeyboardEvent) {
       renamingItem.value = selected[0]
       const item = props.items.find(i => i.path === selected[0])
       if (item) renameValue.value = item.name
+      nextTick(() => {
+        renameInputRef.value?.focus()
+        renameInputRef.value?.select()
+      })
     }
     return
   }
@@ -128,10 +147,10 @@ function handleKeydown(e: KeyboardEvent) {
     return
   }
   
-  // Backspace: Go up
+  // Backspace: Go up (parent directory)
   if (e.key === 'Backspace') {
     e.preventDefault()
-    // Navigate to parent - handled by parent
+    emit('up')
     return
   }
   
@@ -163,19 +182,53 @@ function handleKeydown(e: KeyboardEvent) {
     return
   }
   
-  // Enter: Submit rename or open
-  if (e.key === 'Enter' && renamingItem.value) {
+  // Enter: Submit rename or open selected
+  if (e.key === 'Enter') {
     e.preventDefault()
-    if (renameValue.value.trim()) {
-      fileStore.renameItem(renamingItem.value, renameValue.value.trim())
+    if (renamingItem.value) {
+      if (renameValue.value.trim()) {
+        fileStore.renameItem(renamingItem.value, renameValue.value.trim())
+      }
+      renamingItem.value = null
+    } else {
+      // Open selected item
+      const selected = Array.from(props.selectedPaths)
+      if (selected.length === 1) {
+        const item = props.items.find(i => i.path === selected[0])
+        if (item) emit('open', item)
+      }
     }
-    renamingItem.value = null
     return
   }
   
   // Escape: Cancel rename
   if (e.key === 'Escape' && renamingItem.value) {
     renamingItem.value = null
+    return
+  }
+
+  // Type-ahead search: type letters to jump to matching file
+  if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
+    if (typeAheadTimer) clearTimeout(typeAheadTimer)
+    typeAheadBuffer += e.key.toLowerCase()
+    typeAheadTimer = setTimeout(() => {
+      typeAheadBuffer = ''
+      typeAheadTimer = null
+    }, 800)
+    // Find first item whose name starts with the buffer
+    const match = props.items.find(i => i.name.toLowerCase().startsWith(typeAheadBuffer))
+    if (match) {
+      emit('select', match.path, false)
+      // Scroll into view
+      const idx = props.items.indexOf(match)
+      if (idx >= 0) {
+        const container = containerRef.value
+        if (container) {
+          const rows = container.querySelectorAll('.detail-row, .icon-item, .list-item, .tile-item')
+          rows[idx]?.scrollIntoView({ block: 'nearest' })
+        }
+      }
+    }
     return
   }
 }
@@ -199,6 +252,13 @@ function iconSrc(item: FileItem): string | null {
 
 function fallbackEmoji(item: FileItem): string {
   return item.isDir ? '📁' : '📄'
+}
+
+function handleRenameEnter() {
+  if (renameValue.value.trim() && renamingItem.value) {
+    fileStore.renameItem(renamingItem.value, renameValue.value.trim())
+  }
+  renamingItem.value = null
 }
 </script>
 
@@ -257,12 +317,12 @@ function fallbackEmoji(item: FileItem): string {
           <span v-else class="file-icon">{{ fallbackEmoji(item) }}</span>
           <span v-if="renamingItem === item.path" class="rename-input-wrapper">
             <input
+              :ref="setRenameInputRef"
               class="rename-input"
               v-model="renameValue"
-              @keydown.enter.stop
-              @keydown.escape.stop
+              @keydown.enter.stop="handleRenameEnter"
+              @keydown.escape.stop="renamingItem = null"
               @click.stop
-              autofocus
             />
           </span>
           <span v-else>{{ item.name }}</span>

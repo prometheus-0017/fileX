@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useDesktopStore } from '../../stores'
 import { systemApi } from '../../api'
 import type { DesktopItem } from '../../types'
@@ -19,10 +19,24 @@ const iconMap = ref<Record<string, string>>({})
 const showCloneDialog = ref(false)
 const cloneName = ref('')
 const isCloning = ref(false)
+const isSyncing = ref(false)
 
-// Cell size in px — icon block is 80×90 px
-const CELL_W = 80
-const CELL_H = 90
+// Dynamic cell dimensions — computed from container width so 25 columns always fit
+const cellW = ref(80)
+const cellH = ref(90)
+
+// Rename state
+const renamingItemId = ref<string | null>(null)
+const renameValue = ref('')
+const desktopRenameInputRef = ref<HTMLInputElement | null>(null)
+function setDesktopRenameInputRef(el: any) {
+  desktopRenameInputRef.value = el as HTMLInputElement | null
+}
+
+// Set desktop folder state
+const showSetFolderDialog = ref(false)
+const newDesktopFolder = ref('')
+const isSettingFolder = ref(false)
 
 // Items come directly from the backend (real folder contents)
 const items = computed(() => {
@@ -41,13 +55,172 @@ const currentDesktopName = computed(() => {
 
 onMounted(async () => {
   await desktopStore.loadDesktops()
-  await desktopStore.loadCurrentDesktop()
+  await desktopStore.loadCurrentDesktop(cellW.value, cellH.value)
   await loadDesktopIcons()
+  containerRef.value?.focus()
+  // Compute cell size after first render
+  nextTick(() => computeCellSize())
+  window.addEventListener('resize', handleResize)
 })
+
+// Resize observer to recompute cell size when container changes
+let resizeObserver: ResizeObserver | null = null
+onMounted(() => {
+  nextTick(() => {
+    if (containerRef.value) {
+      resizeObserver = new ResizeObserver(() => computeCellSize())
+      resizeObserver.observe(containerRef.value)
+    }
+  })
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', handleResize)
+  resizeObserver?.disconnect()
+})
+
+function handleResize() {
+  computeCellSize()
+}
+
+let cellSizeInitialized = false
+function computeCellSize() {
+  if (!containerRef.value) return
+  const containerWidth = containerRef.value.clientWidth
+  const cols = desktopStore.gridConfig.cols || 25
+  // Compute cell width so exactly `cols` columns fit
+  const newCellW = Math.floor(containerWidth / cols)
+  // Keep aspect ratio: cellH = cellW * 90/80
+  const newCellH = Math.round(newCellW * 90 / 80)
+  const changed = newCellW !== cellW.value || newCellH !== cellH.value
+  cellW.value = newCellW
+  cellH.value = newCellH
+  // Reload layout if cell size changed or first initialization
+  if ((changed || !cellSizeInitialized) && desktopStore.currentFolder) {
+    cellSizeInitialized = true
+    desktopStore.loadCurrentDesktop(cellW.value, cellH.value).then(() => loadDesktopIcons())
+  }
+  cellSizeInitialized = true
+}
 
 watch(() => desktopStore.currentFolder, async () => {
   await loadDesktopIcons()
 })
+
+// ---- Ctrl+Scroll zoom ----
+function handleWheel(e: WheelEvent) {
+  if (!e.ctrlKey) return
+  const delta = e.deltaY > 0 ? -0.1 : 0.1
+  const newZoom = Math.max(0.5, Math.min(2.0, desktopStore.zoomLevel + delta))
+  desktopStore.setZoom(newZoom)
+}
+
+// ---- Keyboard shortcuts ----
+function handleKeydown(e: KeyboardEvent) {
+  // Don't intercept keys when focus is inside an input (e.g. rename input)
+  const target = e.target as HTMLElement
+  if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return
+
+  // F5: Refresh desktop
+  if (e.key === 'F5') {
+    e.preventDefault()
+    desktopStore.refreshDesktop(cellW.value, cellH.value).then(() => loadDesktopIcons())
+    return
+  }
+
+  // Ctrl+Shift+N: New folder on desktop
+  if (e.ctrlKey && e.shiftKey && e.key === 'N') {
+    e.preventDefault()
+    desktopStore.createFolder().then(() => loadDesktopIcons())
+    return
+  }
+
+  // F2: Rename selected item
+  if (e.key === 'F2' && selectedItemId.value) {
+    e.preventDefault()
+    startRename(selectedItemId.value)
+    return
+  }
+
+  // Delete: Delete selected item
+  if (e.key === 'Delete' && selectedItemId.value) {
+    e.preventDefault()
+    const item = items.value.find(i => i.id === selectedItemId.value)
+    if (item) desktopStore.deleteItem(item.path).then(() => loadDesktopIcons())
+    selectedItemId.value = null
+    return
+  }
+
+  // Ctrl+A: Select all (prevent default)
+  if (e.ctrlKey && e.key === 'a') {
+    e.preventDefault()
+    return
+  }
+
+  // Escape: Cancel rename or clear selection
+  if (e.key === 'Escape') {
+    if (renamingItemId.value) {
+      cancelRename()
+    } else {
+      selectedItemId.value = null
+    }
+    return
+  }
+
+  // Enter: Confirm rename
+  if (e.key === 'Enter' && renamingItemId.value) {
+    e.preventDefault()
+    confirmRename()
+    return
+  }
+}
+
+function startRename(id: string) {
+  const item = items.value.find(i => i.id === id)
+  if (!item) return
+  renamingItemId.value = id
+  renameValue.value = item.name
+  nextTick(() => {
+    desktopRenameInputRef.value?.focus()
+    desktopRenameInputRef.value?.select()
+  })
+}
+
+function confirmRename() {
+  if (!renamingItemId.value || !renameValue.value.trim()) {
+    cancelRename()
+    return
+  }
+  const item = items.value.find(i => i.id === renamingItemId.value)
+  if (item) {
+    desktopStore.renameItem(item.path, renameValue.value.trim()).then(() => loadDesktopIcons())
+  }
+  cancelRename()
+}
+
+function cancelRename() {
+  renamingItemId.value = null
+  renameValue.value = ''
+}
+
+// ---- Set desktop folder ----
+function openSetFolderDialog() {
+  newDesktopFolder.value = ''
+  showSetFolderDialog.value = true
+}
+
+async function handleSetFolder() {
+  const folder = newDesktopFolder.value.trim()
+  if (!folder) return
+  isSettingFolder.value = true
+  try {
+    await desktopStore.setCurrentDesktop(folder)
+    showSetFolderDialog.value = false
+    await loadDesktopIcons()
+  } finally {
+    isSettingFolder.value = false
+  }
+}
 
 async function loadDesktopIcons() {
   const allItems = items.value
@@ -153,8 +326,8 @@ function handleMouseMove(e: MouseEvent) {
   const containerRect = containerRef.value.getBoundingClientRect()
   const rawX = e.clientX - containerRect.left - dragOffset.value.x
   const rawY = e.clientY - containerRect.top - dragOffset.value.y
-  const maxX = containerRect.width - CELL_W
-  const maxY = containerRect.height - CELL_H
+  const maxX = containerRect.width - cellW.value
+  const maxY = containerRect.height - cellH.value
   const px = Math.max(0, Math.min(maxX, rawX))
   const py = Math.max(0, Math.min(maxY, rawY))
   // Update pixel position for visual feedback (grid coords are tentative)
@@ -177,8 +350,8 @@ function handleMouseUp() {
   const item = desktopStore.currentLayout?.items.find(i => i.id === draggingItem.value)
   if (item) {
     // Calculate target grid cell from final pixel position
-    const targetGx = Math.round(item.x / CELL_W)
-    const targetGy = Math.round(item.y / CELL_H)
+    const targetGx = Math.round(item.x / cellW.value)
+    const targetGy = Math.round(item.y / cellH.value)
     const cols = desktopStore.gridConfig.cols
     const rows = desktopStore.gridConfig.rows
     const gx = Math.max(0, Math.min(cols - 1, targetGx))
@@ -190,8 +363,8 @@ function handleMouseUp() {
 
     item.grid_x = finalGx
     item.grid_y = finalGy
-    item.x = finalGx * CELL_W
-    item.y = finalGy * CELL_H
+    item.x = finalGx * cellW.value
+    item.y = finalGy * cellH.value
 
     if (didDrag.value) {
       desktopStore.saveLayout()
@@ -228,13 +401,28 @@ function openCloneDialog() {
   cloneName.value = ''
   showCloneDialog.value = true
 }
+
+async function handleSyncDesktop() {
+  isSyncing.value = true
+  try {
+    await desktopStore.syncDesktop(cellW.value, cellH.value)
+    await loadDesktopIcons()
+  } catch (e) {
+    console.error('Sync desktop failed:', e)
+  } finally {
+    isSyncing.value = false
+  }
+}
 </script>
 
 <template>
   <div
     ref="containerRef"
     class="desktop-container"
+    tabindex="0"
+    @keydown="handleKeydown"
     @contextmenu="handleBackgroundContextmenu"
+    @wheel.prevent="handleWheel"
   >
     <!-- Grid overlay (visual guide, hidden in production) -->
     <!--
@@ -250,17 +438,27 @@ function openCloneDialog() {
       :key="item.id"
       class="desktop-item"
       :class="{ selected: selectedItemId === item.id, dragging: draggingItem === item.id }"
-      :style="{ left: item.x + 'px', top: item.y + 'px' }"
+      :style="{ left: item.x + 'px', top: item.y + 'px', width: cellW + 'px', height: cellH + 'px' }"
       @click="handleItemClick($event, item)"
       @dblclick="handleDblClick(item)"
       @contextmenu="handleItemContextmenu($event, item)"
       @mousedown="handleMouseDown($event, item)"
     >
-      <div class="desktop-icon-wrapper">
+      <div class="desktop-icon-wrapper" :style="{ transform: `scale(${desktopStore.zoomLevel})` }">
         <img v-if="getItemIconSrc(item)" class="desktop-icon-img" :src="getItemIconSrc(item)!" :alt="item.name" />
         <div v-else class="desktop-icon">{{ item.icon || '📁' }}</div>
       </div>
-      <div class="desktop-label">{{ item.name }}</div>
+      <div v-if="renamingItemId === item.id" class="desktop-rename-wrapper">
+        <input
+          :ref="setDesktopRenameInputRef"
+          class="desktop-rename-input"
+          v-model="renameValue"
+          @keydown.enter.stop="confirmRename"
+          @keydown.escape.stop="cancelRename"
+          @click.stop
+        />
+      </div>
+      <div v-else class="desktop-label">{{ item.name }}</div>
     </div>
 
     <!-- Bottom bar: desktop name + clone button -->
@@ -271,9 +469,41 @@ function openCloneDialog() {
           {{ desktopStore.currentFolder }}
         </div>
       </div>
-      <button class="clone-btn" @click="openCloneDialog" title="克隆当前桌面">
-        ⧉ 克隆桌面
-      </button>
+      <div class="desktop-btn-group">
+        <button class="clone-btn" @click="openSetFolderDialog" title="设置桌面文件夹">
+          📂 设置桌面
+        </button>
+        <button class="clone-btn" @click="openCloneDialog" title="克隆当前桌面">
+          ⧉ 克隆桌面
+        </button>
+        <button class="clone-btn" @click="handleSyncDesktop" :disabled="isSyncing" title="从 Windows 桌面同步布局">
+          {{ isSyncing ? '同步中…' : '🔄 同步Desktop' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Set desktop folder dialog -->
+    <div v-if="showSetFolderDialog" class="clone-dialog-overlay" @click.self="showSetFolderDialog = false">
+      <div class="clone-dialog">
+        <h3>设置桌面文件夹</h3>
+        <p class="clone-desc">
+          输入一个文件夹路径作为桌面。该文件夹中的文件将显示为桌面图标。
+        </p>
+        <label>文件夹路径</label>
+        <input
+          v-model="newDesktopFolder"
+          type="text"
+          placeholder="例如: C:\Users\xxx\Desktop"
+          class="clone-input"
+          @keyup.enter="handleSetFolder"
+        />
+        <div class="clone-actions">
+          <button class="clone-cancel" @click="showSetFolderDialog = false">取消</button>
+          <button class="clone-confirm" :disabled="isSettingFolder || !newDesktopFolder.trim()" @click="handleSetFolder">
+            {{ isSettingFolder ? '设置中…' : '确认设置' }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- Clone dialog -->
@@ -310,6 +540,7 @@ function openCloneDialog() {
   background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
   overflow: hidden;
   user-select: none;
+  outline: none;
 }
 
 .desktop-item {
@@ -317,8 +548,6 @@ function openCloneDialog() {
   display: flex;
   flex-direction: column;
   align-items: center;
-  width: 80px;
-  height: 90px;
   padding: 8px 4px;
   border-radius: 6px;
   cursor: pointer;
@@ -370,6 +599,21 @@ function openCloneDialog() {
   flex-shrink: 0;
 }
 
+.desktop-rename-wrapper {
+  flex-shrink: 0;
+}
+.desktop-rename-input {
+  background: rgba(0, 0, 0, 0.6);
+  border: 1px solid rgba(0, 120, 212, 0.8);
+  border-radius: 3px;
+  color: #fff;
+  font-size: 12px;
+  padding: 1px 4px;
+  width: 72px;
+  text-align: center;
+  outline: none;
+}
+
 /* Bottom bar */
 .desktop-bottombar {
   position: absolute;
@@ -386,6 +630,7 @@ function openCloneDialog() {
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   pointer-events: auto;
   z-index: 20;
+  gap: 8px;
 }
 
 .desktop-info {
@@ -421,6 +666,15 @@ function openCloneDialog() {
   background: rgba(255, 255, 255, 0.18);
   border-color: rgba(255, 255, 255, 0.35);
   color: #fff;
+}
+.clone-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.desktop-btn-group {
+  display: flex;
+  gap: 8px;
 }
 
 /* Clone dialog */

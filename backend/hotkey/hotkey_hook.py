@@ -4,15 +4,7 @@
 """
 
 import keyboard
-import ctypes
 from typing import Optional, Callable
-
-user32 = ctypes.WinDLL('user32')
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype = ctypes.c_short
-
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
 
 
 class WinEHook:
@@ -27,25 +19,40 @@ class WinEHook:
     def __init__(self, on_trigger: Callable):
         """
         Args:
-            on_trigger: Win+E 被按下时的回调函数，在主线程中执行。
+            on_trigger: Win+E 被按下时的回调函数。
         """
         self._on_trigger = on_trigger
         self._hook_id: Optional[int] = None
         self._running = False
+        self._win_down = 0           # Win 键按下计数（左+右）
+        self._suppressed_during_win = False  # 当前 Win 按住期间是否有键被拦截
 
     def _on_key_event(self, event):
         """键盘事件处理，在 keyboard 内部线程中执行。"""
-        if event.name == 'e' and event.event_type == 'down':
-            lwin = user32.GetAsyncKeyState(VK_LWIN) & 0x8000
-            rwin = user32.GetAsyncKeyState(VK_RWIN) & 0x8000
-            if lwin or rwin:
-                # 调用回调（打开预热窗口），在 keyboard 线程中执行
-                try:
-                    self._on_trigger()
-                    print("[WinEHook] 捕获键盘事件:", event)
-                except Exception as e:
-                    print(f"[WinEHook] 回调异常: {e}", flush=True)
-                return False  # 拦截 E 键，阻止资源管理器
+        name = event.name
+        etype = event.event_type
+
+        # 跟踪 Win 键状态
+        if name in ('windows', 'left windows', 'right windows'):
+            if etype == 'down':
+                self._win_down += 1
+            elif etype == 'up':
+                self._win_down = max(0, self._win_down - 1)
+                if self._suppressed_during_win:
+                    # 拦截过键 → 也拦截 Win 的 keyup，防止开始菜单弹出
+                    self._suppressed_during_win = False
+                    return False
+            return True
+
+        # Win 按住时拦截 E 键
+        if name == 'e' and etype == 'down' and self._win_down > 0:
+            try:
+                self._on_trigger()
+            except Exception as e:
+                print(f"[WinEHook] 回调异常: {e}", flush=True)
+            self._suppressed_during_win = True
+            return False  # 拦截 E，阻止资源管理器
+
         return True
 
     def start(self):

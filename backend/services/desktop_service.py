@@ -1,7 +1,7 @@
 """
 Desktop Service - Desktop layout persistence with folder-based management.
 Each desktop is associated with a folder path, storing layout data.
-Grid: 10 columns x 21 rows. Icons can be freely positioned on any grid cell.
+Grid: 25 columns x 10 rows. Icons can be freely positioned on any grid cell.
 """
 import os
 import json
@@ -14,8 +14,8 @@ from pathlib import Path
 DATA_DIR = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'FileX')
 CONFIG_FILE = 'desktops.json'
 
-# Grid dimensions: 21 columns (width) x 10 rows (height)
-GRID_COLS = 21
+# Grid dimensions: 25 columns (width) x 10 rows (height)
+GRID_COLS = 25
 GRID_ROWS = 10
 
 
@@ -102,11 +102,18 @@ class DesktopService:
         self._save_config()
         return {'status': 'ok', 'folder': folder}
 
-    def load_layout(self, folder: str) -> dict:
+    def load_layout(self, folder: str, visible_cols: int = None, cell_w: int = 80, cell_h: int = 90) -> dict:
         """
         Load desktop layout for a folder.
         Reads actual files from the folder and merges with saved layout data.
-        Files without saved positions get auto-placed in empty grid cells.
+        Files without saved positions get auto-placed in empty grid cells,
+        preferring the visible area first.
+        If visible_cols is provided, off-screen items are compacted into the
+        visible area, and auto-placed positions are auto-saved.
+        
+        Args:
+            cell_w: Grid cell width in pixels (default 80)
+            cell_h: Grid cell height in pixels (default 90)
         
         Returns:
             {
@@ -166,8 +173,8 @@ class DesktopService:
                     'is_dir': item['is_dir'],
                     'grid_x': gx,
                     'grid_y': gy,
-                    'x': gx * 80,
-                    'y': gy * 90,
+                    'x': gx * cell_w,
+                    'y': gy * cell_h,
                 })
                 occupied.add((gx, gy))
             else:
@@ -183,15 +190,54 @@ class DesktopService:
                     'y': -1,
                 })
         
-        # Auto-place items without positions
+        # Track whether we modified any positions (to auto-save)
+        modified = False
+        
+        # Auto-place items without positions, preferring visible area
         for item in merged_items:
             if item['grid_x'] == -1:
-                gx, gy = self._find_empty_cell(occupied)
+                gx, gy = self._find_empty_cell(occupied, visible_cols)
                 item['grid_x'] = gx
                 item['grid_y'] = gy
-                item['x'] = gx * 80
-                item['y'] = gy * 90
+                item['x'] = gx * cell_w
+                item['y'] = gy * cell_h
                 occupied.add((gx, gy))
+                modified = True
+        
+        # Compact off-screen items into visible empty cells
+        if visible_cols is not None and visible_cols < GRID_COLS:
+            # Find items beyond the visible area
+            offscreen = [it for it in merged_items if it['grid_x'] >= visible_cols]
+            if offscreen:
+                # Remove off-screen items from occupied set temporarily
+                for it in offscreen:
+                    occupied.discard((it['grid_x'], it['grid_y']))
+                    it['grid_x'] = -1
+                    it['grid_y'] = -1
+                # Re-place them in visible empty cells
+                for it in offscreen:
+                    gx, gy = self._find_empty_cell(occupied, visible_cols)
+                    it['grid_x'] = gx
+                    it['grid_y'] = gy
+                    it['x'] = gx * cell_w
+                    it['y'] = gy * cell_h
+                    occupied.add((gx, gy))
+                modified = True
+        
+        # Auto-save if we modified any positions (so they persist across reloads)
+        if modified:
+            self._desktops[folder] = {
+                'folder': folder,
+                'name': saved.get('name', os.path.basename(folder) or folder),
+                'items': [{
+                    'path': it['path'],
+                    'grid_x': it['grid_x'],
+                    'grid_y': it['grid_y'],
+                    'x': it['x'],
+                    'y': it['y'],
+                } for it in merged_items],
+            }
+            self._save_config()
         
         return {
             'folder': folder,
@@ -201,12 +247,28 @@ class DesktopService:
             'grid_rows': GRID_ROWS,
         }
 
-    def _find_empty_cell(self, occupied: set) -> tuple:
-        """Find the first empty grid cell (column-major order: top-to-bottom, left-to-right)."""
-        for col in range(GRID_COLS):
-            for row in range(GRID_ROWS):
+    def _find_empty_cell(self, occupied: set, visible_cols: int = None) -> tuple:
+        """Find the first empty grid cell, preferring the visible area.
+        
+        Scans visible area first (row-major: left-to-right, top-to-bottom),
+        then falls back to the full grid.
+        """
+        vis_cols = visible_cols if visible_cols is not None else GRID_COLS
+        vis_cols = min(vis_cols, GRID_COLS)
+        
+        # First pass: visible area (row-major order for natural placement)
+        for row in range(GRID_ROWS):
+            for col in range(vis_cols):
                 if (col, row) not in occupied:
                     return (col, row)
+        
+        # Second pass: full grid (for overflow beyond visible area)
+        if vis_cols < GRID_COLS:
+            for col in range(vis_cols, GRID_COLS):
+                for row in range(GRID_ROWS):
+                    if (col, row) not in occupied:
+                        return (col, row)
+        
         return (0, 0)  # fallback
 
     def save_layout(self, folder: str, data: dict) -> dict:
@@ -324,3 +386,185 @@ class DesktopService:
         self._save_config()
         
         return {'status': 'ok', 'folder': target_folder, 'name': clone_name}
+
+    def sync_with_windows_desktop(self, folder: str, cell_w: int = 80, cell_h: int = 90) -> dict:
+        """
+        将本系统桌面布局与 Windows 桌面同步。
+
+        同步规则:
+        1. 同时存在于本系统桌面和 Windows 桌面的文件 → 按 Windows 布局排布
+        2. 仅存在于本系统桌面（Windows 没有）→ 忽略，保持原位
+        3. 仅存在于 Windows 桌面（本系统没有）→ 顺序填补本系统桌面空缺
+
+        位置映射: Windows 像素坐标 → 本系统网格坐标 (CELL cell_w×cell_h)
+
+        Args:
+            cell_w: Grid cell width in pixels (default 80)
+            cell_h: Grid cell height in pixels (default 90)
+        """
+        from services.get_desktop_layout import get_win_desktop_layout
+
+        folder = self._normalize_folder(folder)
+
+        # 获取 Windows 桌面布局
+        try:
+            win_layout = get_win_desktop_layout()
+        except Exception as e:
+            raise RuntimeError(f"无法获取 Windows 桌面布局: {e}")
+
+        win_icons = win_layout.get('icons', [])
+
+        # 读取本系统桌面实际文件
+        real_items = []
+        if os.path.isdir(folder):
+            try:
+                for entry_name in os.listdir(folder):
+                    entry_path = os.path.join(folder, entry_name)
+                    if entry_name.startswith('$'):
+                        continue
+                    real_items.append({
+                        'name': entry_name,
+                        'path': os.path.normpath(entry_path),
+                        'is_dir': os.path.isdir(entry_path),
+                    })
+            except PermissionError:
+                pass
+
+        # 构建本系统文件名 → item 映射（保留原始文件名，含 .lnk）
+        sys_name_to_item = {item['name']: item for item in real_items}
+
+        # Windows 文件名 → 像素位置 映射
+        win_name_to_pos = {icon['name']: (icon['x'], icon['y']) for icon in win_icons}
+
+        # 分类: 共有文件（按 Win 布局）+ 仅系统文件（保持原位）
+        occupied = set()
+        positioned_items = []
+        matched_win_names = set()  # 已匹配的 Windows 图标名
+        matched_sys_names = set()  # 已匹配的系统文件名
+
+        # 1) 第一轮: 原名精确匹配
+        for name, sys_item in sys_name_to_item.items():
+            if name in win_name_to_pos:
+                px, py = win_name_to_pos[name]
+                gx = px // cell_w
+                gy = py // cell_h
+                gx = max(0, min(GRID_COLS - 1, gx))
+                gy = max(0, min(GRID_ROWS - 1, gy))
+                positioned_items.append({
+                    'path': sys_item['path'],
+                    'name': name,
+                    'is_dir': sys_item['is_dir'],
+                    'grid_x': gx,
+                    'grid_y': gy,
+                    'x': gx * cell_w,
+                    'y': gy * cell_h,
+                })
+                occupied.add((gx, gy))
+                matched_win_names.add(name)
+                matched_sys_names.add(name)
+
+        # 2) 第二轮: 未匹配的系统 .lnk 文件去掉 .lnk 再尝试匹配未匹配的 Windows 图标
+        for name, sys_item in sys_name_to_item.items():
+            if name in matched_sys_names:
+                continue
+            if name.lower().endswith('.lnk'):
+                stripped = name[:-4]
+                if stripped in win_name_to_pos and stripped not in matched_win_names:
+                    px, py = win_name_to_pos[stripped]
+                    gx = px // cell_w
+                    gy = py // cell_h
+                    gx = max(0, min(GRID_COLS - 1, gx))
+                    gy = max(0, min(GRID_ROWS - 1, gy))
+                    positioned_items.append({
+                        'path': sys_item['path'],
+                        'name': name,
+                        'is_dir': sys_item['is_dir'],
+                        'grid_x': gx,
+                        'grid_y': gy,
+                        'x': gx * cell_w,
+                        'y': gy * cell_h,
+                    })
+                    occupied.add((gx, gy))
+                    matched_win_names.add(stripped)
+                    matched_sys_names.add(name)
+
+        # 3) 仅系统文件: 保持已保存位置，若无则暂不分配
+        saved = self._desktops.get(folder, {})
+        saved_positions = {item['path']: item for item in saved.get('items', []) if item.get('path')}
+
+        for name, sys_item in sys_name_to_item.items():
+            if name in matched_sys_names:
+                continue
+            norm_path = sys_item['path']
+            if norm_path in saved_positions:
+                sp = saved_positions[norm_path]
+                gx = sp.get('grid_x', -1)
+                gy = sp.get('grid_y', -1)
+                if (gx, gy) not in occupied and gx >= 0 and gy >= 0:
+                    positioned_items.append({
+                        'path': norm_path,
+                        'name': name,
+                        'is_dir': sys_item['is_dir'],
+                        'grid_x': gx,
+                        'grid_y': gy,
+                        'x': gx * cell_w,
+                        'y': gy * cell_h,
+                    })
+                    occupied.add((gx, gy))
+                    continue
+            # 没有保存位置或位置已被占 → 先标记待分配
+            positioned_items.append({
+                'path': norm_path,
+                'name': name,
+                'is_dir': sys_item['is_dir'],
+                'grid_x': -1,
+                'grid_y': -1,
+                'x': -1,
+                'y': -1,
+            })
+
+        # 4) 对未分配位置的系统文件，填补剩余空缺
+        for item in positioned_items:
+            if item['grid_x'] == -1:
+                gx, gy = self._find_empty_cell(occupied)
+                item['grid_x'] = gx
+                item['grid_y'] = gy
+                item['x'] = gx * cell_w
+                item['y'] = gy * cell_h
+                occupied.add((gx, gy))
+
+        # 构建保存数据
+        save_items = [{
+            'path': it['path'],
+            'grid_x': it['grid_x'],
+            'grid_y': it['grid_y'],
+            'x': it['x'],
+            'y': it['y'],
+        } for it in positioned_items]
+
+        self._desktops[folder] = {
+            'folder': folder,
+            'name': saved.get('name', os.path.basename(folder) or folder),
+            'items': save_items,
+        }
+        self._save_config()
+
+        # 返回新布局（与 load_layout 返回格式一致）
+        result_items = [{
+            'id': it['path'],
+            'path': it['path'],
+            'name': it['name'],
+            'is_dir': it['is_dir'],
+            'grid_x': it['grid_x'],
+            'grid_y': it['grid_y'],
+            'x': it['x'],
+            'y': it['y'],
+        } for it in positioned_items]
+
+        return {
+            'folder': folder,
+            'name': saved.get('name', os.path.basename(folder) or folder),
+            'items': result_items,
+            'grid_cols': GRID_COLS,
+            'grid_rows': GRID_ROWS,
+        }

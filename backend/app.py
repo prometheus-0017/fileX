@@ -91,12 +91,34 @@ def create_app() -> Flask:
             return jsonify({'error': str(e)}), 409
         except Exception as e:
             return jsonify({'error': str(e)}), 500
+
+    @app.route('/api/desktop/sync', methods=['POST'])
+    def sync_desktop():
+        """同步当前桌面布局与 Windows 桌面。"""
+        from flask import request, jsonify
+        data = request.get_json() or {}
+        folder = data.get('folder', '')
+        cell_w = int(data.get('cell_w', 80))
+        cell_h = int(data.get('cell_h', 90))
+        if not folder:
+            folder = desktop_svc.get_current_desktop()
+        if not folder:
+            return jsonify({'error': 'no current desktop set'}), 400
+        try:
+            result = desktop_svc.sync_with_windows_desktop(folder, cell_w=cell_w, cell_h=cell_h)
+            return jsonify(result)
+        except RuntimeError as e:
+            return jsonify({'error': str(e)}), 500
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
     # --- End specific routes ---
     
     @app.route('/api/desktop/<path:folder>', methods=['GET'])
     def get_desktop(folder):
-        from flask import jsonify
-        layout = desktop_svc.load_layout(folder)
+        from flask import request, jsonify
+        cell_w = int(request.args.get('cell_w', 80))
+        cell_h = int(request.args.get('cell_h', 90))
+        layout = desktop_svc.load_layout(folder, cell_w=cell_w, cell_h=cell_h)
         return jsonify(layout)
     
     @app.route('/api/desktop/<path:folder>', methods=['PUT'])
@@ -133,7 +155,7 @@ def create_app() -> Flask:
 
 def get_dev_url() -> str:
     """Get the Vite dev server URL for development."""
-    return 'http://localhost:5173'
+    return 'http://localhost:15173'
 
 
 def get_prod_url(app: Flask) -> str:
@@ -151,9 +173,9 @@ def main():
     app = create_app()
     
     # Determine mode
-    is_dev = os.environ.get('FILEX_DEV', '1') == '1'
+    is_dev = os.environ.get('FILEX_DEV', '0') == '1'
     
-    if is_dev:
+    if is_dev or True:
         # Development: run Flask in background thread, use Vite dev server
         flask_thread = threading.Thread(
             target=lambda: app.run(host='127.0.0.1', port=5000, debug=False, use_reloader=False),

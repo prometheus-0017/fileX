@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import type { DriveInfo } from '../../types'
 
 defineProps<{
   drives: DriveInfo[]
+  collapsed?: boolean
 }>()
 
 const emit = defineEmits<{
   navigate: [path: string]
+  'toggle-collapse': []
 }>()
 
 const quickAccess = [
@@ -28,30 +29,36 @@ function formatSize(bytes: number): string {
 </script>
 
 <template>
-  <div class="sidebar">
+  <div class="sidebar" :class="{ collapsed }">
+    <div class="sidebar-toggle" @click="emit('toggle-collapse')" :title="collapsed ? '展开侧栏' : '收起侧栏'">
+      <span class="toggle-icon">{{ collapsed ? '▶' : '◀' }}</span>
+    </div>
+
     <div class="sidebar-section">
-      <div class="section-title">Quick Access</div>
+      <div class="section-title" v-if="!collapsed">Quick Access</div>
       <div
         v-for="item in quickAccess"
         :key="item.path"
         class="sidebar-item"
         @click="emit('navigate', item.path)"
+        :title="collapsed ? item.name : ''"
       >
         <span class="item-icon">{{ item.icon }}</span>
-        <span class="item-name">{{ item.name }}</span>
+        <span class="item-name" v-if="!collapsed">{{ item.name }}</span>
       </div>
     </div>
 
     <div class="sidebar-section">
-      <div class="section-title">This PC</div>
+      <div class="section-title" v-if="!collapsed">This PC</div>
       <div
         v-for="drive in drives"
         :key="drive.letter"
         class="sidebar-item drive-item"
         @click="emit('navigate', drive.mountpoint)"
+        :title="collapsed ? (drive.label || drive.letter) : ''"
       >
         <span class="item-icon">💾</span>
-        <div class="drive-info">
+        <div class="drive-info" v-if="!collapsed">
           <span class="item-name">{{ drive.label || drive.letter }}</span>
           <div class="drive-bar">
             <div
@@ -72,8 +79,35 @@ function formatSize(bytes: number): string {
   background: #252526;
   border-right: 1px solid #3e3e3e;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px 0;
   flex-shrink: 0;
+  position: relative;
+  transition: width 0.2s ease;
+}
+.sidebar.collapsed {
+  width: 48px;
+}
+
+.sidebar-toggle {
+  position: absolute;
+  top: 6px;
+  right: 0;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: #888;
+  font-size: 10px;
+  border-radius: 3px;
+  z-index: 5;
+  transition: background 0.15s, color 0.15s;
+}
+.sidebar-toggle:hover {
+  background: #3e3e3e;
+  color: #ccc;
 }
 
 .sidebar-section {
@@ -96,6 +130,10 @@ function formatSize(bytes: number): string {
   cursor: pointer;
   gap: 8px;
   transition: background 0.1s;
+}
+.sidebar.collapsed .sidebar-item {
+  padding: 6px 0;
+  justify-content: center;
 }
 .sidebar-item:hover {
   background: #2a2d2e;

@@ -154,8 +154,12 @@ export const desktopApi = {
     })
   },
 
-  getLayout(folder: string): Promise<import('../types').DesktopLayout> {
-    return request<import('../types').DesktopLayout>(`/desktop/${encodeURIComponent(folder)}`)
+  getLayout(folder: string, cellW?: number, cellH?: number): Promise<import('../types').DesktopLayout> {
+    const qs = new URLSearchParams()
+    if (cellW) qs.set('cell_w', String(cellW))
+    if (cellH) qs.set('cell_h', String(cellH))
+    const query = qs.toString()
+    return request<import('../types').DesktopLayout>(`/desktop/${encodeURIComponent(folder)}${query ? '?' + query : ''}`)
   },
 
   saveLayout(folder: string, data: import('../types').DesktopLayout) {
@@ -190,6 +194,16 @@ export const desktopApi = {
     return request<{ status: string; folder: string; name: string }>('/desktop/clone', {
       method: 'POST',
       body: JSON.stringify({ source, target, name }),
+    })
+  },
+
+  syncDesktop(folder?: string, cellW?: number, cellH?: number): Promise<import('../types').DesktopLayout> {
+    const body: any = { folder: folder || '' }
+    if (cellW) body.cell_w = cellW
+    if (cellH) body.cell_h = cellH
+    return request<import('../types').DesktopLayout>('/desktop/sync', {
+      method: 'POST',
+      body: JSON.stringify(body),
     })
   },
 }

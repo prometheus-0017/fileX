@@ -13,6 +13,7 @@ const navStore = useNavStore()
 const systemStore = useSystemStore()
 
 const showDesktop = ref(true)
+const sidebarCollapsed = ref(false)
 const contextMenu = ref({ visible: false, x: 0, y: 0, target: null as any, isBackground: true })
 const showNewFileModal = ref(false)
 const newFileContent = ref('')
@@ -113,7 +114,9 @@ function handleCancelNewFile() {
     <div class="main-content">
       <SideBar
         :drives="systemStore.drives"
+        :collapsed="sidebarCollapsed"
         @navigate="handleNavigate"
+        @toggle-collapse="sidebarCollapsed = !sidebarCollapsed"
       />
       
       <div class="content-area" @contextmenu="handleContextMenu($event, null)">
@@ -136,6 +139,7 @@ function handleCancelNewFile() {
           @sort="fileStore.setSort"
           @toggle-folders-first="fileStore.setFoldersFirst"
           @contextmenu="handleContextMenu"
+          @up="handleUp"
         />
       </div>
     </div>
