@@ -17,6 +17,7 @@ PAGE_READWRITE = 0x04
 LVM_GETITEMCOUNT = 0x1004
 LVM_GETITEMPOSITION = 0x1010
 LVM_GETITEMTEXTW = 0x1073
+LVM_GETITEMSPACING = 0x1023  # 获取图标间距 (LOWORD=宽度, HIWORD=高度)
 LVIF_TEXT = 0x0001
 MAX_ITEM_TEXT = 512
 
@@ -175,6 +176,45 @@ def get_desktop_icons(lv_hwnd):
     return icons
 
 
+def get_icon_spacing(lv_hwnd, icons: list) -> tuple:
+    """从图标位置推算图标间距和网格原点。
+
+    Returns:
+        (spacing_w, spacing_h, origin_x, origin_y): 图标间距和网格原点
+    """
+    if len(icons) < 2:
+        return (75, 80, 0, 0)  # 默认值
+
+    def calc_spacing_and_origin(coords):
+        """从坐标列表推算网格间距和原点"""
+        if len(coords) < 2:
+            return None, min(coords) if coords else 0
+        # 网格原点是该方向的最小坐标
+        origin = min(coords)
+        # 计算相对于原点的坐标
+        relative = sorted(set(c - origin for c in coords))
+        if len(relative) < 2:
+            return None, origin
+        # 计算相邻坐标的差值
+        diffs = [relative[i] - relative[i - 1] for i in range(1, len(relative)) if relative[i] - relative[i - 1] > 0]
+        if not diffs:
+            return None, origin
+        # 统计每个差值出现的次数，取众数
+        from collections import Counter
+        counts = Counter(diffs)
+        # 返回出现次数最多的差值和原点
+        return counts.most_common(1)[0][0], origin
+
+    # 收集所有 X 和 Y 坐标（去重）
+    x_coords = [i['x'] for i in icons]
+    y_coords = [i['y'] for i in icons]
+
+    spacing_w, origin_x = calc_spacing_and_origin(x_coords)
+    spacing_h, origin_y = calc_spacing_and_origin(y_coords)
+
+    return (spacing_w or 75, spacing_h or 80, origin_x, origin_y)
+
+
 # ── 公开接口 ──────────────────────────────────────────────────────
 def get_win_desktop_layout() -> dict:
     """获取 Windows 桌面布局，供 FileX 系统同步使用。
@@ -182,6 +222,7 @@ def get_win_desktop_layout() -> dict:
     Returns:
         {
             'screen': {'width': int, 'height': int},
+            'icon_spacing': {'width': int, 'height': int},
             'icons': [{'name': str, 'x': int, 'y': int}, ...]
         }
 
@@ -192,8 +233,11 @@ def get_win_desktop_layout() -> dict:
     screen_h = win32api.GetSystemMetrics(1)
     lv_hwnd = find_all_listviews()
     icons = get_desktop_icons(lv_hwnd)
+    spacing_w, spacing_h, origin_x, origin_y = get_icon_spacing(lv_hwnd, icons)
     return {
         'screen': {'width': screen_w, 'height': screen_h},
+        'icon_spacing': {'width': spacing_w, 'height': spacing_h},
+        'icon_origin': {'x': origin_x, 'y': origin_y},
         'icons': icons,
     }
 

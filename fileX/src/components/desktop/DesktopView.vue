@@ -21,9 +21,9 @@ const cloneName = ref('')
 const isCloning = ref(false)
 const isSyncing = ref(false)
 
-// Dynamic cell dimensions — computed from container width so 25 columns always fit
-const cellW = ref(80)
-const cellH = ref(90)
+// Dynamic cell dimensions — use store directly
+const cellW = computed(() => desktopStore.cellW)
+const cellH = computed(() => desktopStore.cellH)
 
 // Rename state
 const renamingItemId = ref<string | null>(null)
@@ -55,7 +55,7 @@ const currentDesktopName = computed(() => {
 
 onMounted(async () => {
   await desktopStore.loadDesktops()
-  await desktopStore.loadCurrentDesktop(cellW.value, cellH.value)
+  await desktopStore.loadCurrentDesktop()
   await loadDesktopIcons()
   containerRef.value?.focus()
   // Compute cell size after first render
@@ -92,13 +92,13 @@ function computeCellSize() {
   const newCellW = Math.floor(containerWidth / cols)
   // Keep aspect ratio: cellH = cellW * 90/80
   const newCellH = Math.round(newCellW * 90 / 80)
-  const changed = newCellW !== cellW.value || newCellH !== cellH.value
-  cellW.value = newCellW
-  cellH.value = newCellH
+  const changed = newCellW !== desktopStore.cellW || newCellH !== desktopStore.cellH
+  desktopStore.cellW = newCellW
+  desktopStore.cellH = newCellH
   // Reload layout if cell size changed or first initialization
   if ((changed || !cellSizeInitialized) && desktopStore.currentFolder) {
     cellSizeInitialized = true
-    desktopStore.loadCurrentDesktop(cellW.value, cellH.value).then(() => loadDesktopIcons())
+    desktopStore.loadCurrentDesktop().then(() => loadDesktopIcons())
   }
   cellSizeInitialized = true
 }
@@ -124,7 +124,7 @@ function handleKeydown(e: KeyboardEvent) {
   // F5: Refresh desktop
   if (e.key === 'F5') {
     e.preventDefault()
-    desktopStore.refreshDesktop(cellW.value, cellH.value).then(() => loadDesktopIcons())
+    desktopStore.refreshDesktop().then(() => loadDesktopIcons())
     return
   }
 
@@ -326,8 +326,8 @@ function handleMouseMove(e: MouseEvent) {
   const containerRect = containerRef.value.getBoundingClientRect()
   const rawX = e.clientX - containerRect.left - dragOffset.value.x
   const rawY = e.clientY - containerRect.top - dragOffset.value.y
-  const maxX = containerRect.width - cellW.value
-  const maxY = containerRect.height - cellH.value
+  const maxX = containerRect.width - desktopStore.cellW
+  const maxY = containerRect.height - desktopStore.cellH
   const px = Math.max(0, Math.min(maxX, rawX))
   const py = Math.max(0, Math.min(maxY, rawY))
   // Update pixel position for visual feedback (grid coords are tentative)
@@ -350,8 +350,8 @@ function handleMouseUp() {
   const item = desktopStore.currentLayout?.items.find(i => i.id === draggingItem.value)
   if (item) {
     // Calculate target grid cell from final pixel position
-    const targetGx = Math.round(item.x / cellW.value)
-    const targetGy = Math.round(item.y / cellH.value)
+    const targetGx = Math.round(item.x / desktopStore.cellW)
+    const targetGy = Math.round(item.y / desktopStore.cellH)
     const cols = desktopStore.gridConfig.cols
     const rows = desktopStore.gridConfig.rows
     const gx = Math.max(0, Math.min(cols - 1, targetGx))
@@ -361,12 +361,12 @@ function handleMouseUp() {
     const occupied = getOccupiedCells(item.id)
     const [finalGx, finalGy] = findNearestEmpty(gx, gy, occupied)
 
-    item.grid_x = finalGx
-    item.grid_y = finalGy
-    item.x = finalGx * cellW.value
-    item.y = finalGy * cellH.value
-
+    // Only update position if an actual drag occurred
     if (didDrag.value) {
+      item.grid_x = finalGx
+      item.grid_y = finalGy
+      item.x = finalGx * desktopStore.cellW
+      item.y = finalGy * desktopStore.cellH
       desktopStore.saveLayout()
     }
   }
@@ -405,7 +405,7 @@ function openCloneDialog() {
 async function handleSyncDesktop() {
   isSyncing.value = true
   try {
-    await desktopStore.syncDesktop(cellW.value, cellH.value)
+    await desktopStore.syncDesktop()
     await loadDesktopIcons()
   } catch (e) {
     console.error('Sync desktop failed:', e)

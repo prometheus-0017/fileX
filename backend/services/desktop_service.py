@@ -413,6 +413,12 @@ class DesktopService:
             raise RuntimeError(f"无法获取 Windows 桌面布局: {e}")
 
         win_icons = win_layout.get('icons', [])
+        icon_spacing = win_layout.get('icon_spacing', {})
+        icon_origin = win_layout.get('icon_origin', {})
+        spacing_w = icon_spacing.get('width', 75)  # Windows 图标单元宽度
+        spacing_h = icon_spacing.get('height', 80)  # Windows 图标单元高度
+        origin_x = icon_origin.get('x', 0)  # Windows 网格 X 原点
+        origin_y = icon_origin.get('y', 0)  # Windows 网格 Y 原点
 
         # 读取本系统桌面实际文件
         real_items = []
@@ -442,14 +448,30 @@ class DesktopService:
         matched_win_names = set()  # 已匹配的 Windows 图标名
         matched_sys_names = set()  # 已匹配的系统文件名
 
+        def _snap_to_grid(px: int, py: int) -> tuple:
+            """将 Windows 像素坐标用图标间距转换为网格，若目标格已占用则螺旋搜索最近空格"""
+            gx = round((px - origin_x) / spacing_w)
+            gy = round((py - origin_y) / spacing_h)
+            gx = max(0, min(GRID_COLS - 1, gx))
+            gy = max(0, min(GRID_ROWS - 1, gy))
+            if (gx, gy) not in occupied:
+                return (gx, gy)
+            # 螺旋搜索最近空格
+            for radius in range(1, max(GRID_COLS, GRID_ROWS)):
+                for dy in range(-radius, radius + 1):
+                    for dx in range(-radius, radius + 1):
+                        if abs(dx) != radius and abs(dy) != radius:
+                            continue
+                        nx, ny = gx + dx, gy + dy
+                        if 0 <= nx < GRID_COLS and 0 <= ny < GRID_ROWS and (nx, ny) not in occupied:
+                            return (nx, ny)
+            return (gx, gy)  # fallback
+
         # 1) 第一轮: 原名精确匹配
         for name, sys_item in sys_name_to_item.items():
             if name in win_name_to_pos:
                 px, py = win_name_to_pos[name]
-                gx = px // cell_w
-                gy = py // cell_h
-                gx = max(0, min(GRID_COLS - 1, gx))
-                gy = max(0, min(GRID_ROWS - 1, gy))
+                gx, gy = _snap_to_grid(px, py)
                 positioned_items.append({
                     'path': sys_item['path'],
                     'name': name,
@@ -471,10 +493,7 @@ class DesktopService:
                 stripped = name[:-4]
                 if stripped in win_name_to_pos and stripped not in matched_win_names:
                     px, py = win_name_to_pos[stripped]
-                    gx = px // cell_w
-                    gy = py // cell_h
-                    gx = max(0, min(GRID_COLS - 1, gx))
-                    gy = max(0, min(GRID_ROWS - 1, gy))
+                    gx, gy = _snap_to_grid(px, py)
                     positioned_items.append({
                         'path': sys_item['path'],
                         'name': name,

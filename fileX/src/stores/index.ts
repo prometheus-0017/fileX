@@ -256,6 +256,8 @@ export const useDesktopStore = defineStore('desktop', () => {
   const currentFolder = ref<string | null>(null)
   const gridConfig = ref<{ cols: number; rows: number }>({ cols: 25, rows: 10 })
   const zoomLevel = ref(1.0)
+  const cellW = ref(80)
+  const cellH = ref(90)
 
   // Load zoom level from localStorage on init
   try {
@@ -284,7 +286,7 @@ export const useDesktopStore = defineStore('desktop', () => {
     }
   }
 
-  async function loadCurrentDesktop(cellW?: number, cellH?: number) {
+  async function loadCurrentDesktop() {
     try {
       await loadGridConfig()
       const result = await desktopApi.getCurrentDesktop()
@@ -296,7 +298,7 @@ export const useDesktopStore = defineStore('desktop', () => {
         await desktopApi.setCurrentDesktop(folder)
       }
       currentFolder.value = folder
-      currentLayout.value = await desktopApi.getLayout(folder, cellW, cellH)
+      currentLayout.value = await desktopApi.getLayout(folder, cellW.value, cellH.value)
     } catch (e) {
       console.error('Load current desktop error:', e)
     }
@@ -407,16 +409,16 @@ export const useDesktopStore = defineStore('desktop', () => {
     currentLayout.value.items.push(item)
   }
 
-  async function refreshDesktop(cellW?: number, cellH?: number) {
+  async function refreshDesktop() {
     if (!currentFolder.value) return
     await loadGridConfig()
-    currentLayout.value = await desktopApi.getLayout(currentFolder.value, cellW, cellH)
+    currentLayout.value = await desktopApi.getLayout(currentFolder.value, cellW.value, cellH.value)
   }
 
-  async function syncDesktop(cellW?: number, cellH?: number) {
+  async function syncDesktop() {
     if (!currentFolder.value) return
     try {
-      const result = await desktopApi.syncDesktop(currentFolder.value, cellW, cellH)
+      const result = await desktopApi.syncDesktop(currentFolder.value, cellW.value, cellH.value)
       currentLayout.value = result
     } catch (e) {
       console.error('Sync desktop error:', e)
@@ -426,6 +428,18 @@ export const useDesktopStore = defineStore('desktop', () => {
 
   async function renameItem(path: string, newName: string) {
     await fileApi.rename(path, newName)
+    // Update path in saved layout so backend can match it on future loads
+    if (currentLayout.value) {
+      const item = currentLayout.value.items.find(i => i.path === path)
+      if (item) {
+        const dir = item.path.replace(/[\\/][^\\/]*$/, '')
+        const newPath = dir + '\\' + newName
+        item.name = newName
+        item.path = newPath
+        item.id = newPath
+        await saveLayout()
+      }
+    }
     await refreshDesktop()
   }
 
@@ -454,7 +468,7 @@ export const useDesktopStore = defineStore('desktop', () => {
   }
 
   return {
-    desktops, currentLayout, currentFolder, gridConfig, zoomLevel,
+    desktops, currentLayout, currentFolder, gridConfig, zoomLevel, cellW, cellH,
     loadDesktops, loadCurrentDesktop, setCurrentDesktop, saveLayout,
     deleteDesktop, renameDesktop, cloneDesktop, loadGridConfig,
     updateItemPosition, updateItemPixelPosition, addItem, removeItem,
