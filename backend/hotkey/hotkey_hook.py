@@ -36,7 +36,8 @@ class WinEHook:
         self._running = False
         self._win_down = False              # Win 键是否物理按住
         self._intercepted = False           # 本轮 Win 按住期间是否拦截了 E
-        self._forwarded_keys: set = set()   # 本轮已转发的按键名（防重复）
+        self._forwarded_keys: set = set()   # 当前仍按住的已转发按键名
+        self._has_forwarded = False         # 本轮 Win 按住期间是否转发过任何键
         self._win_down_time: float = 0      # Win 键按下时间戳（超时安全）
         self._simulating = False            # 是否正在模拟按键（防递归）
 
@@ -60,6 +61,7 @@ class WinEHook:
             self._win_down = False
             self._intercepted = False
             self._forwarded_keys.clear()
+            self._has_forwarded = False
 
         # ── Win 键 ↓：必须拦截，不能让 Windows 看到 ──
         if name in ('windows', 'left windows', 'right windows'):
@@ -70,17 +72,20 @@ class WinEHook:
                 self._win_down_time = time.monotonic()
                 self._intercepted = False
                 self._forwarded_keys.clear()
+                self._has_forwarded = False
                 return False  # ★ 拦截，Windows 不知道 Win 被按下
             elif etype == 'up':
                 self._win_down = False
-                if not self._intercepted and not self._forwarded_keys:
+                if not self._intercepted and not self._has_forwarded:
                     # 没有转发/拦截任何键 → 单独 Win 按下 → 弹开始菜单
                     self._open_start_menu()
                 else:
-                    # 转发过组合键 → 模拟 Win↑ 清理 Windows 内部状态
+                    # 转发过或拦截过 → 模拟 Win↑ 清理 Windows 内部状态
+                    # （_forward_key 不发 Win↑，由这里统一发）
                     self._send_win_up()
                 self._intercepted = False
                 self._forwarded_keys.clear()
+                self._has_forwarded = False
                 return False  # 始终拦截 Win↑
 
         # ── 已转发的组合键：抑制重复 down，处理 up ──
@@ -103,9 +108,10 @@ class WinEHook:
                     self._intercepted = True
                 return False  # 始终拦截 E（含重复）
             else:
-                # 其他键 → 转发 Win+key 组合给系统
+                # 其他键 → 转发 Win+key 组合给系统（不含 Win↑，由物理 Win↑ 统一处理）
                 self._forward_key(name)
                 self._forwarded_keys.add(name)
+                self._has_forwarded = True
                 return False  # 拦截原始事件（转发是模拟的新事件）
 
         # ── Win 按住时的普通按键 up（未被转发过的） ──
@@ -144,12 +150,13 @@ class WinEHook:
 
     def _forward_key(self, key_name: str):
         """转发 Win+key 组合键。
-        模拟完整序列：Win↓ → key↓ → key↑ → Win↑
+        模拟序列：Win↓ → key↓ → key↑（不发 Win↑，保持 Win 按住状态）
+        Win↑ 由物理 Win 释放时统一发送。
         """
         self._simulating = True
         try:
             keys = key_name.split('+')
-            # Win↓
+            # Win↓（让 Windows 认为 Win 按住）
             ctypes.windll.user32.keybd_event(0x5B, 0, 0x0001, 0)
             # 按下所有组合键
             for k in keys:
@@ -157,8 +164,7 @@ class WinEHook:
             # 释放所有组合键（反序）
             for k in reversed(keys):
                 keyboard.release(k)
-            # Win↑
-            ctypes.windll.user32.keybd_event(0x5B, 0, 0x0003, 0)
+            # ★ 不发 Win↑，让 Windows 保持 Win 按住
         except Exception:
             pass
         self._simulating = False

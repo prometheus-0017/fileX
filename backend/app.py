@@ -111,6 +111,41 @@ def create_app() -> Flask:
             return jsonify({'error': str(e)}), 500
         except Exception as e:
             return jsonify({'error': str(e)}), 500
+    @app.route('/api/desktop/snap', methods=['POST'])
+    def snap_position():
+        """Convert pixel coordinates to grid coordinates with collision resolution.
+        
+        Body: { folder: str, x: int, y: int, cell_w: int, cell_h: int, exclude_id?: str }
+        Returns: { grid_x: int, grid_y: int }
+        """
+        from flask import request, jsonify
+        data = request.get_json() or {}
+        folder = data.get('folder', '')
+        px = int(data.get('x', 0))
+        py = int(data.get('y', 0))
+        cell_w = int(data.get('cell_w', 80))
+        cell_h = int(data.get('cell_h', 90))
+        exclude_id = data.get('exclude_id')
+
+        if not folder:
+            folder = desktop_svc.get_current_desktop()
+        if not folder:
+            return jsonify({'error': 'no folder provided'}), 400
+
+        # Build occupied set from current layout, excluding the dragged item
+        layout = desktop_svc._desktops.get(desktop_svc._normalize_folder(folder), {})
+        occupied = set()
+        for item in layout.get('items', []):
+            item_id = item.get('path', '')
+            if item_id != exclude_id:
+                gx = item.get('grid_x', -1)
+                gy = item.get('grid_y', -1)
+                if gx >= 0 and gy >= 0:
+                    occupied.add((gx, gy))
+
+        grid_x, grid_y = desktop_svc.snap_position(px, py, cell_w, cell_h, occupied)
+        return jsonify({'grid_x': grid_x, 'grid_y': grid_y})
+
     # --- End specific routes ---
     
     @app.route('/api/desktop/<path:folder>', methods=['GET'])

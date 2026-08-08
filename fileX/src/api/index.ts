@@ -206,4 +206,18 @@ export const desktopApi = {
       body: JSON.stringify(body),
     })
   },
+
+  snapPosition(params: {
+    folder: string
+    x: number
+    y: number
+    cell_w: number
+    cell_h: number
+    exclude_id?: string
+  }): Promise<{ grid_x: number; grid_y: number }> {
+    return request<{ grid_x: number; grid_y: number }>('/desktop/snap', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    })
+  },
 }

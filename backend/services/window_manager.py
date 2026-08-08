@@ -7,6 +7,8 @@ import time
 from typing import Optional, Callable
 
 import webview
+import ctypes
+import ctypes.wintypes
 
 
 class WindowManager:
@@ -101,6 +103,7 @@ class WindowManager:
             # Show the pre-warmed window
             try:
                 prewarm.show()
+                self._force_foreground(prewarm)
             except Exception:
                 pass
             
@@ -109,6 +112,33 @@ class WindowManager:
             return True
         
         return False
+
+    def _force_foreground(self, window: webview.Window):
+        """Force a pywebview window to the foreground with focus."""
+        try:
+            hwnd = window.hwnd
+            if not hwnd:
+                return
+
+            user32 = ctypes.windll.user32
+
+            # 获取当前前台窗口
+            fg_hwnd = user32.GetForegroundWindow()
+
+            # 附加当前线程到前台线程的输入队列，绕过前台锁定
+            current_tid = user32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None)
+            user32.AttachThreadInput(current_tid, fg_tid, True)
+
+            # 将窗口带到前台
+            user32.SetForegroundWindow(hwnd)
+            user32.BringWindowToTop(hwnd)
+
+            # 分离线程
+            user32.AttachThreadInput(current_tid, fg_tid, False)
+
+        except Exception:
+            pass
 
     def get_active_count(self) -> int:
         """Get number of active windows."""

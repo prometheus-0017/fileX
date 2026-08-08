@@ -252,6 +252,7 @@ class DesktopService:
         
         Scans visible area first (row-major: left-to-right, top-to-bottom),
         then falls back to the full grid.
+        Used for auto-placement of new items (not collision resolution).
         """
         vis_cols = visible_cols if visible_cols is not None else GRID_COLS
         vis_cols = min(vis_cols, GRID_COLS)
@@ -270,6 +271,58 @@ class DesktopService:
                         return (col, row)
         
         return (0, 0)  # fallback
+
+    @staticmethod
+    def _spiral_find_empty(gx: int, gy: int, occupied: set) -> tuple:
+        """Spiral search for the nearest empty cell around (gx, gy).
+
+        Used for collision resolution when a target cell is already occupied.
+        This is the SINGLE source of truth for spiral-based collision search,
+        shared by drag-snap, sync-snap, and any future grid placement.
+
+        Args:
+            gx, gy: Target grid coordinates
+            occupied: Set of (col, row) tuples already in use
+
+        Returns:
+            (col, row) of the nearest empty cell
+        """
+        # Clamp target to grid bounds
+        gx = max(0, min(GRID_COLS - 1, gx))
+        gy = max(0, min(GRID_ROWS - 1, gy))
+
+        if (gx, gy) not in occupied:
+            return (gx, gy)
+
+        for radius in range(1, max(GRID_COLS, GRID_ROWS)):
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    if abs(dx) != radius and abs(dy) != radius:
+                        continue  # only perimeter
+                    nx, ny = gx + dx, gy + dy
+                    if 0 <= nx < GRID_COLS and 0 <= ny < GRID_ROWS and (nx, ny) not in occupied:
+                        return (nx, ny)
+
+        return (gx, gy)  # fallback (grid completely full)
+
+    def snap_position(self, px: int, py: int, cell_w: int, cell_h: int,
+                      occupied: set) -> tuple:
+        """Convert pixel coordinates to grid coordinates with collision resolution.
+
+        This is the unified entry point for any pixel→grid conversion.
+        Called by: drag-snap API, sync, and potentially load_layout.
+
+        Args:
+            px, py: Pixel position
+            cell_w, cell_h: Grid cell dimensions in pixels
+            occupied: Set of (col, row) tuples already in use
+
+        Returns:
+            (grid_x, grid_y) snapped grid coordinates
+        """
+        gx = round(px / cell_w)
+        gy = round(py / cell_h)
+        return self._spiral_find_empty(gx, gy, occupied)
 
     def save_layout(self, folder: str, data: dict) -> dict:
         """
@@ -452,20 +505,7 @@ class DesktopService:
             """将 Windows 像素坐标用图标间距转换为网格，若目标格已占用则螺旋搜索最近空格"""
             gx = round((px - origin_x) / spacing_w)
             gy = round((py - origin_y) / spacing_h)
-            gx = max(0, min(GRID_COLS - 1, gx))
-            gy = max(0, min(GRID_ROWS - 1, gy))
-            if (gx, gy) not in occupied:
-                return (gx, gy)
-            # 螺旋搜索最近空格
-            for radius in range(1, max(GRID_COLS, GRID_ROWS)):
-                for dy in range(-radius, radius + 1):
-                    for dx in range(-radius, radius + 1):
-                        if abs(dx) != radius and abs(dy) != radius:
-                            continue
-                        nx, ny = gx + dx, gy + dy
-                        if 0 <= nx < GRID_COLS and 0 <= ny < GRID_ROWS and (nx, ny) not in occupied:
-                            return (nx, ny)
-            return (gx, gy)  # fallback
+            return self._spiral_find_empty(gx, gy, occupied)
 
         # 1) 第一轮: 原名精确匹配
         for name, sys_item in sys_name_to_item.items():

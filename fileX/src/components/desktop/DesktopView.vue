@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useDesktopStore } from '../../stores'
-import { systemApi } from '../../api'
+import { systemApi, desktopApi } from '../../api'
 import type { DesktopItem } from '../../types'
 
 const emit = defineEmits<{
@@ -268,44 +268,8 @@ function handleItemClick(e: MouseEvent, item: DesktopItem) {
 }
 
 /**
- * Build a Set of occupied grid cells from all items except the dragged one.
+ * Drag and drop
  */
-function getOccupiedCells(excludeId: string): Set<string> {
-  const occupied = new Set<string>()
-  for (const it of items.value) {
-    if (it.id !== excludeId) {
-      occupied.add(`${it.grid_x},${it.grid_y}`)
-    }
-  }
-  return occupied
-}
-
-/**
- * Find the nearest empty cell to (gx, gy) using spiral search.
- */
-function findNearestEmpty(gx: number, gy: number, occupied: Set<string>): [number, number] {
-  const cols = desktopStore.gridConfig.cols
-  const rows = desktopStore.gridConfig.rows
-  if (!occupied.has(`${gx},${gy}`) && gx >= 0 && gx < cols && gy >= 0 && gy < rows) {
-    return [gx, gy]
-  }
-  // Spiral outward
-  for (let radius = 1; radius < Math.max(cols, rows); radius++) {
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        if (Math.abs(dx) !== radius && Math.abs(dy) !== radius) continue // only perimeter
-        const nx = gx + dx
-        const ny = gy + dy
-        if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && !occupied.has(`${nx},${ny}`)) {
-          return [nx, ny]
-        }
-      }
-    }
-  }
-  return [gx, gy] // fallback
-}
-
-// ---- Drag and drop ----
 function handleMouseDown(e: MouseEvent, item: DesktopItem) {
   if (e.button !== 0) return
   e.preventDefault()
@@ -338,7 +302,7 @@ function handleMouseMove(e: MouseEvent) {
   }
 }
 
-function handleMouseUp() {
+async function handleMouseUp() {
   document.removeEventListener('mousemove', handleMouseMove)
   document.removeEventListener('mouseup', handleMouseUp)
 
@@ -348,26 +312,24 @@ function handleMouseUp() {
   }
 
   const item = desktopStore.currentLayout?.items.find(i => i.id === draggingItem.value)
-  if (item) {
-    // Calculate target grid cell from final pixel position
-    const targetGx = Math.round(item.x / desktopStore.cellW)
-    const targetGy = Math.round(item.y / desktopStore.cellH)
-    const cols = desktopStore.gridConfig.cols
-    const rows = desktopStore.gridConfig.rows
-    const gx = Math.max(0, Math.min(cols - 1, targetGx))
-    const gy = Math.max(0, Math.min(rows - 1, targetGy))
-
-    // Collision detection: if target cell is occupied, find nearest empty
-    const occupied = getOccupiedCells(item.id)
-    const [finalGx, finalGy] = findNearestEmpty(gx, gy, occupied)
-
-    // Only update position if an actual drag occurred
-    if (didDrag.value) {
-      item.grid_x = finalGx
-      item.grid_y = finalGy
-      item.x = finalGx * desktopStore.cellW
-      item.y = finalGy * desktopStore.cellH
+  if (item && didDrag.value) {
+    try {
+      // Delegate grid snap + collision resolution to backend
+      const result = await desktopApi.snapPosition({
+        folder: desktopStore.currentFolder || '',
+        x: item.x,
+        y: item.y,
+        cell_w: desktopStore.cellW,
+        cell_h: desktopStore.cellH,
+        exclude_id: item.id,
+      })
+      item.grid_x = result.grid_x
+      item.grid_y = result.grid_y
+      item.x = result.grid_x * desktopStore.cellW
+      item.y = result.grid_y * desktopStore.cellH
       desktopStore.saveLayout()
+    } catch (e) {
+      console.error('Snap position error:', e)
     }
   }
 
