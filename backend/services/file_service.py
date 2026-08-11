@@ -59,8 +59,8 @@ class FileService:
                 stat_result = os.stat(full_path)
                 is_dir = stat.S_ISDIR(stat_result.st_mode)
                 
-                # Apply filter
-                if filter_text and not fnmatch.fnmatch(name.lower(), filter_text.lower()):
+                # Apply filter (substring match)
+                if filter_text and filter_text.lower() not in name.lower():
                     continue
                 
                 # Get file type description
