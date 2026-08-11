@@ -88,10 +88,10 @@ class WindowManager:
         
         threading.Thread(target=mark_ready, daemon=True).start()
 
-    def show_prewarm_window(self) -> bool:
+    def show_prewarm_window(self) -> Optional[webview.Window]:
         """
         Show the pre-warmed window and create a new pre-warmed one.
-        Returns True if a pre-warmed window was shown.
+        Returns the shown window on success, or None if not available.
         """
         with self._lock:
             prewarm = self._prewarm_window
@@ -109,9 +109,9 @@ class WindowManager:
             
             # Create a new pre-warmed window for next time
             self.prewarm_next()
-            return True
+            return prewarm
         
-        return False
+        return None
 
     def _force_foreground(self, window: webview.Window):
         """Force a pywebview window to the foreground with focus."""
@@ -139,6 +139,21 @@ class WindowManager:
 
         except Exception:
             pass
+
+    def navigate_in_window(self, window: webview.Window, path: str) -> bool:
+        """Navigate *window* to *path* via evaluate_js (no reload).
+
+        Returns True if JS was evaluated successfully.
+        """
+        # Escape path for JS string literal (backslashes + quotes)
+        escaped = path.replace('\\', '\\\\').replace("'", "\\'")
+        js = f"window.__filexNavigate && window.__filexNavigate('{escaped}')"
+        try:
+            window.evaluate_js(js)
+            return True
+        except Exception as e:
+            print(f"[WindowManager] navigate_in_window error: {e}", flush=True)
+            return False
 
     def get_active_count(self) -> int:
         """Get number of active windows."""
