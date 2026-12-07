@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
-import { useDesktopStore } from '../../stores'
+import { useDesktopStore, useFileStore } from '../../stores'
 import { systemApi, desktopApi } from '../../api'
+import { useTypeAhead } from '../../composables/useTypeAhead'
 import type { DesktopItem } from '../../types'
 
 const emit = defineEmits<{
@@ -10,6 +11,7 @@ const emit = defineEmits<{
 }>()
 
 const desktopStore = useDesktopStore()
+const fileStore = useFileStore()
 const containerRef = ref<HTMLElement>()
 const draggingItem = ref<string | null>(null)
 const didDrag = ref(false)
@@ -52,6 +54,15 @@ const currentDesktopName = computed(() => {
   }
   return '未设置桌面'
 })
+
+// 按键定位：复用列表模式的 type-ahead 逻辑，输入字母定位到同名开头的图标
+const typeAhead = useTypeAhead<DesktopItem>(
+  () => items.value,
+  (item) => item.name,
+  (item) => {
+    selectedItemId.value = item.id
+  },
+)
 
 onMounted(async () => {
   await desktopStore.loadDesktops()
@@ -131,7 +142,14 @@ function handleKeydown(e: KeyboardEvent) {
   // Ctrl+Shift+N: New folder on desktop
   if (e.ctrlKey && e.shiftKey && e.key === 'N') {
     e.preventDefault()
-    desktopStore.createFolder().then(() => loadDesktopIcons())
+    desktopStore.createFolder().then((result) => {
+      loadDesktopIcons()
+      // Enter filename-edit state for the newly created folder
+      if (result && result.path) {
+        selectedItemId.value = result.path
+        startRename(result.path)
+      }
+    })
     return
   }
 
@@ -157,6 +175,21 @@ function handleKeydown(e: KeyboardEvent) {
     return
   }
 
+  // Ctrl+C / Ctrl+X / Ctrl+V: 走系统剪贴板，与资源管理器互通
+  if (e.ctrlKey && !e.shiftKey && !e.altKey && 'cxv'.includes(e.key.toLowerCase())) {
+    e.preventDefault()
+    const key = e.key.toLowerCase()
+    if (key === 'v') {
+      pasteToDesktop()
+      return
+    }
+    const item = items.value.find(i => i.id === selectedItemId.value)
+    if (!item) return
+    if (key === 'c') fileStore.copyPaths([item.path])
+    else fileStore.cutPaths([item.path])
+    return
+  }
+
   // Escape: Cancel rename or clear selection
   if (e.key === 'Escape') {
     if (renamingItemId.value) {
@@ -173,12 +206,24 @@ function handleKeydown(e: KeyboardEvent) {
     confirmRename()
     return
   }
+
+  // Type-ahead: 输入字母定位到匹配名称的桌面图标
+  typeAhead.handleKey(e)
+}
+
+/** 把系统剪贴板里的文件粘到当前桌面文件夹，然后重排布局。 */
+async function pasteToDesktop() {
+  const folder = desktopStore.currentFolder
+  if (!folder) return
+  await fileStore.pasteInto(folder)
+  await desktopStore.refreshDesktop()
 }
 
 function startRename(id: string) {
   const item = items.value.find(i => i.id === id)
   if (!item) return
   renamingItemId.value = id
+  selectedItemId.value = id
   renameValue.value = item.name
   nextTick(() => {
     desktopRenameInputRef.value?.focus()
@@ -186,21 +231,29 @@ function startRename(id: string) {
   })
 }
 
-function confirmRename() {
-  if (!renamingItemId.value || !renameValue.value.trim()) {
-    cancelRename()
-    return
-  }
-  const item = items.value.find(i => i.id === renamingItemId.value)
-  if (item) {
-    desktopStore.renameItem(item.path, renameValue.value.trim()).then(() => loadDesktopIcons())
-  }
+async function confirmRename() {
+  const id = renamingItemId.value
+  const name = renameValue.value.trim()
+  const item = id ? items.value.find(i => i.id === id) : undefined
   cancelRename()
+  if (!item) return
+  // Empty or unchanged name: nothing to rename, focus already restored
+  if (!name || name === item.name) return
+  try {
+    const newPath = await desktopStore.renameItem(item.path, name)
+    await loadDesktopIcons()
+    // The layout was reloaded with the new path — keep selection on that item
+    selectedItemId.value = newPath
+  } catch (e) {
+    console.error('Rename error:', e)
+  }
 }
 
 function cancelRename() {
   renamingItemId.value = null
   renameValue.value = ''
+  // The input is unmounted with the rename state, so hand focus back to the desktop
+  nextTick(() => containerRef.value?.focus())
 }
 
 // ---- Set desktop folder ----
@@ -226,8 +279,9 @@ async function loadDesktopIcons() {
   const allItems = items.value
   if (allItems.length === 0) return
   try {
+    // 只拉未缓存的图标：刷新、粘贴后通常只有一两个新条目
     const paths = allItems
-      .filter(i => i.path)
+      .filter(i => i.path && !iconMap.value[i.path])
       .map(i => ({ path: i.path, type: i.is_dir ? 'folder' : 'file' }))
     if (paths.length === 0) return
     const result = await systemApi.getIconsBatch(paths, 'medium')
@@ -241,6 +295,9 @@ async function loadDesktopIcons() {
   }
 }
 
+// 布局里出现新条目（粘贴、外部新建）时自动补齐图标
+watch(items, () => { loadDesktopIcons() })
+
 function getItemIconSrc(item: DesktopItem): string | null {
   const icon = iconMap.value[item.path]
   return icon ? `data:image/png;base64,${icon}` : null
@@ -248,7 +305,12 @@ function getItemIconSrc(item: DesktopItem): string | null {
 
 function handleDblClick(item: DesktopItem) {
   if (didDrag.value) return // ignore dblclick after drag
-  emit('navigate', item.path)
+  // 与资源管理器一致：文件夹进入，文件用默认程序打开
+  if (item.is_dir) {
+    emit('navigate', item.path)
+  } else {
+    fileStore.openFile(item.path)
+  }
 }
 
 function handleItemContextmenu(e: MouseEvent, item: DesktopItem) {
@@ -399,7 +461,7 @@ async function handleSyncDesktop() {
       v-for="item in items"
       :key="item.id"
       class="desktop-item"
-      :class="{ selected: selectedItemId === item.id, dragging: draggingItem === item.id }"
+      :class="{ selected: selectedItemId === item.id, dragging: draggingItem === item.id, cut: fileStore.isCutPath(item.path) }"
       :style="{ left: item.x + 'px', top: item.y + 'px', width: cellW + 'px', height: cellH + 'px' }"
       @click="handleItemClick($event, item)"
       @dblclick="handleDblClick(item)"
@@ -418,6 +480,7 @@ async function handleSyncDesktop() {
           @keydown.enter.stop="confirmRename"
           @keydown.escape.stop="cancelRename"
           @click.stop
+          @dblclick.stop
         />
       </div>
       <div v-else class="desktop-label">{{ item.name }}</div>
@@ -523,6 +586,10 @@ async function handleSyncDesktop() {
 .desktop-item.selected {
   background: rgba(0, 120, 212, 0.32);
   outline: 1.5px solid rgba(0, 120, 212, 0.7);
+}
+/* 剪切待粘贴：与列表视图一致的半透明幽灵态 */
+.desktop-item.cut {
+  opacity: 0.45;
 }
 .desktop-item.dragging {
   opacity: 0.65;

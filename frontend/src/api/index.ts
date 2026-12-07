@@ -1,7 +1,7 @@
 // FileX API - Backend API wrappers
-import type { DirectoryListing, DriveInfo, DesktopLayout } from '../types'
+import type { DirectoryListing, DriveInfo, DesktopLayout, ClipboardState, PasteResult, FileContent } from '../types'
 
-const API_BASE = 'http://127.0.0.1:5000/api'
+const API_BASE = 'http://127.0.0.1:6392/api'
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${url}`, {
@@ -58,8 +58,8 @@ export const fileApi = {
     })
   },
 
-  rename(path: string, newName: string) {
-    return request('/files/rename', {
+  rename(path: string, newName: string): Promise<{ old_path: string; new_path: string }> {
+    return request<{ old_path: string; new_path: string }>('/files/rename', {
       method: 'POST',
       body: JSON.stringify({ path, newName }),
     })
@@ -77,6 +77,60 @@ export const fileApi = {
       method: 'POST',
       body: JSON.stringify({ parent, name, content }),
     })
+  },
+
+  /** 读取文本内容；超过 1MB 后端返回 413，调用方据此回退到系统默认程序。 */
+  readFile(path: string): Promise<FileContent> {
+    return request<FileContent>(`/files/content?path=${encodeURIComponent(path)}`)
+  },
+
+  /** 保存编辑结果，覆盖原文件，encoding 用 readFile 报告的那个。 */
+  writeFile(path: string, content: string, encoding: string = 'utf-8') {
+    return request<{ path: string; size: number }>('/files/content', {
+      method: 'PUT',
+      body: JSON.stringify({ path, content, encoding }),
+    })
+  },
+}
+
+// ---- Clipboard API ----
+// 复制/剪切状态存在系统剪贴板（CF_HDROP + Preferred DropEffect）里，
+// 所以 FileX 与资源管理器双向都能粘贴。
+export type PasteMode = 'native' | 'silent' | 'python'
+
+export const clipboardApi = {
+  getState(): Promise<ClipboardState> {
+    return request<ClipboardState>('/files/clipboard')
+  },
+
+  copy(paths: string[]): Promise<ClipboardState> {
+    return request<ClipboardState>('/files/clipboard/copy', {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    })
+  },
+
+  cut(paths: string[]): Promise<ClipboardState> {
+    return request<ClipboardState>('/files/clipboard/cut', {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
+    })
+  },
+
+  paste(params: {
+    destination: string
+    mode?: PasteMode
+    paths?: string[]
+    operation?: 'copy' | 'move'
+  }): Promise<{ result: PasteResult; clipboard: ClipboardState | null }> {
+    return request<{ result: PasteResult; clipboard: ClipboardState | null }>('/files/clipboard/paste', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    })
+  },
+
+  clear(): Promise<ClipboardState> {
+    return request<ClipboardState>('/files/clipboard', { method: 'DELETE' })
   },
 }
 

@@ -1,9 +1,12 @@
 """
 File Service - Core file system operations.
 Pure Python, no Flask/webview dependencies. Testable independently.
+粘贴（paste）例外：默认把复制/移动交给 Windows shell 引擎，以获得与资源
+管理器一致的进度、同名冲突处理与变更通知；不可用时自动回退到纯 Python 实现。
 """
 import os
 import shutil
+import codecs
 import stat
 import time
 import fnmatch
@@ -13,9 +16,17 @@ from typing import Optional
 import psutil
 import send2trash
 
+from services.shell_operation import ShellOperationError, ShellOperationService
+
+# 前端内联编辑器复用“新建文件”的文本框，超过这个大小就交给系统默认程序
+MAX_INLINE_EDIT_BYTES = 1024 * 1024
+
 
 class FileService:
     """Core file system operations."""
+
+    def __init__(self):
+        self.shell_svc = ShellOperationService()
 
     # ------------------------------------------------------------------ #
     # Directory listing
@@ -266,47 +277,202 @@ class FileService:
     # File operations
     # ------------------------------------------------------------------ #
     def copy(self, src_list: list, dst: str) -> dict:
-        """Copy files/folders to destination."""
+        """Copy files/folders to destination (silent, auto-rename on conflict)."""
         dst = os.path.normpath(dst)
         copied = []
         errors = []
-        
+
         for src in src_list:
             src = os.path.normpath(src)
             try:
-                name = os.path.basename(src)
-                dst_path = os.path.join(dst, name)
-                
-                if os.path.isdir(src):
-                    if os.path.exists(dst_path):
-                        shutil.rmtree(dst_path)
-                    shutil.copytree(src, dst_path)
-                else:
-                    shutil.copy2(src, dst_path)
-                
-                copied.append(src)
+                copied.append(self._copy_one(src, dst))
             except Exception as e:
                 errors.append({'path': src, 'error': str(e)})
-        
+
         return {'copied': copied, 'errors': errors}
 
     def move(self, src_list: list, dst: str) -> dict:
-        """Move files/folders to destination."""
+        """Move files/folders to destination (silent, auto-rename on conflict)."""
         dst = os.path.normpath(dst)
         moved = []
         errors = []
-        
+
         for src in src_list:
             src = os.path.normpath(src)
             try:
-                name = os.path.basename(src)
-                dst_path = os.path.join(dst, name)
-                shutil.move(src, dst_path)
-                moved.append(src)
+                moved.append(self._move_one(src, dst))
             except Exception as e:
                 errors.append({'path': src, 'error': str(e)})
-        
+
         return {'moved': moved, 'errors': errors}
+
+    # ------------------------------------------------------------------ #
+    # Clipboard paste
+    # ------------------------------------------------------------------ #
+    def paste(self, sources: list, operation: str, dst: str, mode: str = 'native') -> dict:
+        """
+        粘贴一批文件路径到目录 dst，语义与资源管理器粘贴一致。
+
+        Args:
+            sources: 剪贴板 CF_HDROP 里的路径
+            operation: 'copy'（复制）或 'move'（剪切）
+            dst: 目标目录
+            mode: 'native' → shell 引擎 + 系统进度/冲突对话框（用户操作默认）；
+                  'silent' → shell 引擎但不弹窗，同名自动改名；
+                  'python' → 不依赖 Windows，用于跨平台测试与回退
+
+        Returns:
+            {
+              'operation', 'destination', 'engine',
+              'pasted': [已处理的源路径], 'skipped': [{'path','reason'}],
+              'errors': [{'path','error'}], 'aborted': bool
+            }
+        """
+        dst = os.path.normpath(dst)
+        if not os.path.exists(dst):
+            raise FileNotFoundError(f"Path not found: {dst}")
+        if not os.path.isdir(dst):
+            raise NotADirectoryError(f"Not a directory: {dst}")
+        if operation not in ('copy', 'move'):
+            raise ValueError(f"Unknown paste operation: {operation}")
+        if mode not in ('native', 'silent', 'python'):
+            raise ValueError(f"Unknown paste mode: {mode}")
+
+        accepted, skipped, missing = self._filter_paste_sources(sources, dst, operation)
+
+        result = {
+            'operation': operation,
+            'destination': dst,
+            'engine': 'python',
+            'pasted': [],
+            'skipped': skipped,
+            'errors': [{'path': path, 'error': 'Path not found'} for path in missing],
+            'aborted': False,
+        }
+        if not accepted:
+            return result
+
+        if mode in ('native', 'silent'):
+            try:
+                engine_result = self._paste_with_shell(
+                    accepted, dst, operation, interactive=(mode == 'native')
+                )
+            except ShellOperationError as e:
+                if e.aborted:
+                    result['aborted'] = True
+                    return result
+                if mode == 'silent':
+                    # 调用方显式选了 shell 引擎，失败就如实抛出
+                    raise
+                # 'native' 下 shell 不可用（非 Windows 等）：退回纯 Python
+            else:
+                result.update({
+                    'engine': engine_result['engine'],
+                    'pasted': engine_result['sources'],
+                    'aborted': engine_result['aborted'],
+                })
+                self._notify_pasted(accepted, dst)
+                return result
+
+        # 纯 Python 实现：逐个处理，单个失败不影响其余
+        move_one = self._copy_one if operation == 'copy' else self._move_one
+        for src in accepted:
+            try:
+                move_one(src, dst)
+                result['pasted'].append(src)
+            except Exception as e:
+                result['errors'].append({'path': src, 'error': str(e)})
+
+        self._notify_pasted(accepted, dst)
+        return result
+
+    def _paste_with_shell(self, sources: list, dst: str, operation: str,
+                          interactive: bool) -> dict:
+        """调用 shell 引擎执行复制/移动。"""
+        if operation == 'copy':
+            return self.shell_svc.copy_to(sources, dst, interactive=interactive)
+        return self.shell_svc.move_to(sources, dst, interactive=interactive)
+
+    def _filter_paste_sources(self, sources: list, dst: str,
+                              operation: str) -> tuple:
+        """
+        剔除不能粘贴的条目，与资源管理器的拒绝条件对齐：
+          - 源已不存在（剪切后又被删掉、或剪切粘贴已完成）
+          - 剪切到它自己所在的目录（“不能移动到自己”）
+          - 把目录复制/移动到它自己的子目录里
+
+        Returns:
+            (accepted, skipped, missing)
+        """
+        accepted = []
+        skipped = []
+        missing = []
+
+        for src in sources or []:
+            src = os.path.normpath(str(src))
+            if not os.path.exists(src):
+                missing.append(src)
+                continue
+            if self._is_ancestor(src, dst):
+                skipped.append({'path': src, 'reason': 'cannot paste a folder into itself'})
+                continue
+            if operation == 'move' and os.path.dirname(src) == dst:
+                skipped.append({'path': src, 'reason': 'already in this folder'})
+                continue
+            accepted.append(src)
+
+        return accepted, skipped, missing
+
+    def _notify_pasted(self, sources: list, dst: str) -> None:
+        """让已经打开的资源管理器窗口同步刷新受影响的目录。"""
+        directories = {dst}
+        for src in sources:
+            parent = os.path.dirname(src)
+            if parent:
+                directories.add(parent)
+        self.shell_svc.notify_changed(list(directories))
+
+    def _copy_one(self, src: str, dst_dir: str) -> str:
+        """复制单个条目到目录，目标重名时自动改名。返回落盘路径。"""
+        if self._is_ancestor(src, dst_dir):
+            raise ValueError('Cannot copy a folder into itself')
+        target = self._unique_destination(dst_dir, os.path.basename(src), os.path.isdir(src))
+        if os.path.isdir(src):
+            shutil.copytree(src, target, symlinks=True)
+        else:
+            shutil.copy2(src, target)
+        return target
+
+    def _move_one(self, src: str, dst_dir: str) -> str:
+        """移动单个条目到目录，目标重名时自动改名。返回落盘路径。"""
+        if self._is_ancestor(src, dst_dir):
+            raise ValueError('Cannot move a folder into itself')
+        target = self._unique_destination(dst_dir, os.path.basename(src), os.path.isdir(src))
+        shutil.move(src, target)
+        return target
+
+    def _unique_destination(self, directory: str, name: str, is_dir: bool) -> str:
+        """重名时递增 'name (1).ext'，与新建文件夹/文件的取名规则保持一致。"""
+        candidate = os.path.join(directory, name)
+        if not os.path.exists(candidate):
+            return candidate
+
+        base, ext = (name, '') if is_dir else os.path.splitext(name)
+        counter = 1
+        while True:
+            candidate = os.path.join(directory, f'{base} ({counter}){ext}')
+            if not os.path.exists(candidate):
+                return candidate
+            counter += 1
+
+    @staticmethod
+    def _is_ancestor(candidate: str, path: str) -> bool:
+        """candidate 是否为 path 自身或它的祖先目录。"""
+        if not os.path.isdir(candidate):
+            return False
+        candidate = os.path.normpath(candidate).rstrip('\\') + '\\'
+        path = os.path.normpath(path).rstrip('\\') + '\\'
+        return path.lower().startswith(candidate.lower())
 
     def delete(self, paths: list) -> dict:
         """Delete files/folders (send to recycle bin)."""
@@ -338,33 +504,73 @@ class FileService:
     def create_folder(self, parent: str, name: str) -> dict:
         """Create a new folder."""
         parent = os.path.normpath(parent)
-        path = os.path.join(parent, name)
-        
-        if os.path.exists(path):
-            # Generate unique name
-            counter = 1
-            base_name = name
-            while os.path.exists(path):
-                name = f"{base_name} ({counter})"
-                path = os.path.join(parent, name)
-                counter += 1
-        
+        path = self._unique_destination(parent, name, is_dir=True)
         os.makedirs(path)
-        return {'path': path, 'name': name}
+        return {'path': path, 'name': os.path.basename(path)}
 
     def create_file(self, parent: str, name: str, content: str = '') -> dict:
         """Create a new file with optional content."""
         parent = os.path.normpath(parent)
-        path = os.path.join(parent, name)
-        
-        if os.path.exists(path):
-            counter = 1
-            base_name, ext = os.path.splitext(name)
-            while os.path.exists(path):
-                name = f"{base_name} ({counter}){ext}"
-                path = os.path.join(parent, name)
-                counter += 1
-        
+        path = self._unique_destination(parent, name, is_dir=False)
         with open(path, 'w', encoding='utf-8') as f:
             f.write(content)
-        return {'path': path, 'name': name}
+        return {'path': path, 'name': os.path.basename(path)}
+
+    # ------------------------------------------------------------------ #
+    # Text editing (右键“编辑”：读出来进文本框，保存时写回原文件)
+    # ------------------------------------------------------------------ #
+    def read_text(self, path: str, max_bytes: int = MAX_INLINE_EDIT_BYTES) -> dict:
+        """
+        读取文本文件内容供前端编辑。
+
+        太大（>max_bytes）直接拒绝，让调用方回退到系统默认程序；二进制不报错，
+        只带 binary 标记，由前端决定怎么处理。
+        """
+        path = os.path.normpath(path)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Path not found: {path}")
+        if os.path.isdir(path):
+            raise IsADirectoryError(f"Not a file: {path}")
+
+        size = os.path.getsize(path)
+        if size > max_bytes:
+            raise ValueError(f"File too large for inline editing: {size} bytes (limit {max_bytes})")
+
+        with open(path, 'rb') as f:
+            data = f.read()
+        content, encoding = self._decode_text(data)
+        return {
+            'path': path,
+            'content': content,
+            'encoding': encoding,
+            'size': size,
+            'binary': b'\x00' in data[:8192],
+        }
+
+    def write_text(self, path: str, content: str, encoding: str = 'utf-8') -> dict:
+        """覆盖写入已存在的文本文件，编码沿用 read_text 报告的那个。"""
+        path = os.path.normpath(path)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Path not found: {path}")
+        if os.path.isdir(path):
+            raise IsADirectoryError(f"Not a file: {path}")
+
+        # newline='' 不做 \n -> \r\n 转换，读回来是什么样就写回什么样
+        with open(path, 'w', encoding=encoding, errors='replace', newline='') as f:
+            f.write(content)
+        return {'path': path, 'size': os.path.getsize(path)}
+
+    @staticmethod
+    def _decode_text(data: bytes) -> tuple:
+        """按 UTF-8/GBK 依次试解码，全失败就强解 UTF-8，保证编辑器能显示。
+
+        编码名要能原样写回去：BOM 文件用 utf-8-sig，其余一律 utf-8，
+        不然保存会给本来没有 BOM 的文件加上一个。
+        """
+        encoding = 'utf-8-sig' if data.startswith(codecs.BOM_UTF8) else 'utf-8'
+        for candidate in (encoding, 'gbk'):
+            try:
+                return data.decode(candidate), candidate
+            except UnicodeDecodeError:
+                continue
+        return data.decode('utf-8', errors='replace'), 'utf-8'

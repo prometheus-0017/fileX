@@ -179,6 +179,79 @@ class TestFileOperations:
         assert not os.path.exists(str(file_path))
 
 
+class TestTextEdit:
+    """右键“编辑”用的文本读写（read_text / write_text）。"""
+
+    def test_read_utf8(self, svc, tmp_path):
+        file_path = tmp_path / 'note.txt'
+        file_path.write_text('你好 world', encoding='utf-8')
+
+        result = svc.read_text(str(file_path))
+        assert result['content'] == '你好 world'
+        assert result['encoding'] == 'utf-8'
+        assert result['binary'] is False
+
+    def test_read_keeps_bom_encoding_roundtrip(self, svc, tmp_path):
+        file_path = tmp_path / 'bom.txt'
+        file_path.write_bytes('\ufeff带 BOM'.encode('utf-8'))
+
+        result = svc.read_text(str(file_path))
+        assert result['content'] == '带 BOM'
+        assert result['encoding'] == 'utf-8-sig'
+        # 写回去不能把 BOM 丢了
+        svc.write_text(str(file_path), result['content'], result['encoding'])
+        assert file_path.read_bytes().startswith(b'\xef\xbb\xbf')
+
+    def test_read_gbk(self, svc, tmp_path):
+        file_path = tmp_path / 'gbk.txt'
+        file_path.write_text('中文内容', encoding='gbk')
+
+        result = svc.read_text(str(file_path))
+        assert result['content'] == '中文内容'
+        assert result['encoding'] == 'gbk'
+
+    def test_read_rejects_oversized(self, svc, tmp_path):
+        file_path = tmp_path / 'big.txt'
+        file_path.write_text('x' * 100)
+
+        with pytest.raises(ValueError):
+            svc.read_text(str(file_path), max_bytes=10)
+
+    def test_read_marks_binary(self, svc, tmp_path):
+        file_path = tmp_path / 'blob.bin'
+        file_path.write_bytes(b'\x00\x01\x02\xff')
+
+        assert svc.read_text(str(file_path))['binary'] is True
+
+    def test_read_missing_and_folder(self, svc, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            svc.read_text(str(tmp_path / 'nope.txt'))
+        folder = tmp_path / 'dir'
+        folder.mkdir()
+        with pytest.raises(IsADirectoryError):
+            svc.read_text(str(folder))
+
+    def test_write_preserves_line_endings(self, svc, tmp_path):
+        file_path = tmp_path / 'crlf.txt'
+        file_path.write_bytes(b'line1\r\nline2\r\n')
+
+        content = svc.read_text(str(file_path))['content']
+        svc.write_text(str(file_path), content + 'line3\r\n')
+        assert file_path.read_bytes() == b'line1\r\nline2\r\nline3\r\n'
+
+    def test_write_updates_size(self, svc, tmp_path):
+        file_path = tmp_path / 'edit.txt'
+        file_path.write_text('old')
+
+        result = svc.write_text(str(file_path), 'new longer content')
+        assert result['size'] == len('new longer content')
+        assert file_path.read_text() == 'new longer content'
+
+    def test_write_missing_file(self, svc, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            svc.write_text(str(tmp_path / 'nope.txt'), 'x')
+
+
 class TestGetFileInfo:
     def test_file_info(self, svc, tmp_path):
         file_path = tmp_path / 'test.txt'

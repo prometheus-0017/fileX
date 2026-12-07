@@ -1,8 +1,15 @@
 // FileX Stores - Pinia state management
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
-import type { FileItem, DriveInfo, SortOption, ViewMode, PathPart, DesktopLayout, DesktopItem, DesktopInfo } from '../types'
-import { fileApi, systemApi, desktopApi } from '../api'
+import type {
+  FileItem, DriveInfo, SortOption, ViewMode, PathPart, DesktopLayout, DesktopItem,
+  DesktopInfo, NavEntry, ClipboardState, PasteResult,
+} from '../types'
+import { fileApi, systemApi, desktopApi, clipboardApi, shellApi, type PasteMode } from '../api'
+
+const EMPTY_CLIPBOARD: ClipboardState = {
+  available: false, paths: [], operation: 'none', effect: 0, count: 0, sequence: 0,
+}
 
 // ---- File Store ----
 export const useFileStore = defineStore('file', () => {
@@ -14,8 +21,13 @@ export const useFileStore = defineStore('file', () => {
   const foldersFirst = ref(true)
   const filterText = ref('')
   const loading = ref(false)
-  const clipboard = ref<{ paths: string[]; operation: 'copy' | 'cut' }>({ paths: [], operation: 'copy' })
+  // 剪切/复制状态来自系统剪贴板，所以多个 FileX 窗口与资源管理器共用同一份
+  const clipboard = ref<ClipboardState>({ ...EMPTY_CLIPBOARD })
+  const pasting = ref(false)
+  const notice = ref<string | null>(null)
   const pendingRenamePath = ref<string | null>(null)
+
+  const canPaste = computed(() => clipboard.value.available && clipboard.value.paths.length > 0)
 
   // Reload icons when view mode changes (different icon size needed)
   watch(viewMode, () => {
@@ -31,8 +43,14 @@ export const useFileStore = defineStore('file', () => {
   const parentPath = ref<string | null>(null)
   const pathParts = ref<PathPart[]>([])
 
-  async function navigateTo(path: string) {
+  /**
+   * Load `path`. Pass `filter` to set this folder's search text (use '' for
+   * "no filter"); omit it to keep the current text, which is what refresh()
+   * wants when re-listing the folder we are already showing.
+   */
+  async function navigateTo(path: string, filter?: string) {
     loading.value = true
+    if (filter !== undefined) filterText.value = filter
     try {
       const result = await fileApi.listDirectory({
         path,
@@ -112,6 +130,18 @@ export const useFileStore = defineStore('file', () => {
     }
   }
 
+  /** 资源管理器行为：Shift 点击/连选时，选中锚点到目标点之间（按当前显示顺序）的所有条目 */
+  function selectRange(fromPath: string, toPath: string) {
+    const from = items.value.findIndex(i => i.path === fromPath)
+    const to = items.value.findIndex(i => i.path === toPath)
+    if (from === -1 || to === -1) {
+      selectedPaths.value = new Set([toPath])
+      return
+    }
+    const [lo, hi] = from <= to ? [from, to] : [to, from]
+    selectedPaths.value = new Set(items.value.slice(lo, hi + 1).map(i => i.path))
+  }
+
   function selectAll() {
     selectedPaths.value = new Set(items.value.map(i => i.path))
   }
@@ -147,39 +177,138 @@ export const useFileStore = defineStore('file', () => {
     refresh()
   }
 
-  async function copySelected() {
-    clipboard.value = {
-      paths: Array.from(selectedPaths.value),
-      operation: 'copy',
+  // ---- 剪贴板：写入/读取都经过系统剪贴板 ----
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null
+
+  function setNotice(message: string | null) {
+    notice.value = message
+    if (noticeTimer) clearTimeout(noticeTimer)
+    noticeTimer = message ? setTimeout(() => { notice.value = null }, 4000) : null
+  }
+
+  /**
+   * 从系统剪贴板同步状态（资源管理器里按了 Ctrl+C 也能看到）。
+   * sequence 未变则复用缓存；剪贴板被其它进程占用时保留上次状态。
+   */
+  async function refreshClipboard(): Promise<ClipboardState | null> {
+    try {
+      const state = await clipboardApi.getState()
+      if (state.sequence !== clipboard.value.sequence) clipboard.value = state
+      return state
+    } catch {
+      return null
     }
   }
 
-  async function cutSelected() {
-    clipboard.value = {
-      paths: Array.from(selectedPaths.value),
-      operation: 'cut',
+  async function copyPaths(paths: string[]) {
+    if (paths.length === 0) return
+    try {
+      clipboard.value = await clipboardApi.copy(paths)
+    } catch (e) {
+      setNotice(`复制失败：${(e as Error).message}`)
     }
   }
 
+  async function cutPaths(paths: string[]) {
+    if (paths.length === 0) return
+    try {
+      clipboard.value = await clipboardApi.cut(paths)
+    } catch (e) {
+      setNotice(`剪切失败：${(e as Error).message}`)
+    }
+  }
+
+  function copySelected() {
+    return copyPaths(Array.from(selectedPaths.value))
+  }
+
+  function cutSelected() {
+    return cutPaths(Array.from(selectedPaths.value))
+  }
+
+  async function clearClipboard() {
+    try {
+      clipboard.value = await clipboardApi.clear()
+    } catch (e) {
+      clipboard.value = { ...EMPTY_CLIPBOARD }
+      setNotice(`清空剪贴板失败：${(e as Error).message}`)
+    }
+  }
+
+  /** 路径是否处于“已剪切”状态，列表需要把它画成半透明的幽灵图标。 */
+  function isCutPath(path: string): boolean {
+    return clipboard.value.operation === 'move' && clipboard.value.paths.includes(path)
+  }
+
+  function describePaste(result: PasteResult): string | null {
+    if (result.aborted && result.pasted.length === 0) return '粘贴已取消'
+    if (result.errors.length > 0) {
+      return `${result.errors.length} 个项目粘贴失败：${result.errors[0].error}`
+    }
+    if (result.skipped.length > 0) {
+      return `已跳过 ${result.skipped.length} 个项目：${result.skipped[0].reason}`
+    }
+    return null
+  }
+
+  /**
+   * 把系统剪贴板里的文件粘贴到 destination。
+   * mode='native' 时进度与同名冲突都由系统对话框接手。
+   */
+  async function pasteInto(destination: string, mode: PasteMode = 'native') {
+    if (!destination || pasting.value) return null
+    pasting.value = true
+    try {
+      const response = await clipboardApi.paste({ destination, mode })
+      if (response.clipboard) clipboard.value = response.clipboard
+      setNotice(describePaste(response.result))
+      return response.result
+    } catch (e) {
+      setNotice(`粘贴失败：${(e as Error).message}`)
+      // 失败原因可能就藏在剪贴板状态里，顺手同步一次
+      refreshClipboard()
+      return null
+    } finally {
+      pasting.value = false
+    }
+  }
+
+  /** 粘贴到当前列表目录，完成后刷新列表。 */
   async function pasteToCurrentDir() {
-    if (clipboard.value.paths.length === 0) return
-    if (clipboard.value.operation === 'copy') {
-      await fileApi.copy(clipboard.value.paths, currentPath.value)
-    } else {
-      await fileApi.move(clipboard.value.paths, currentPath.value)
-      clipboard.value = { paths: [], operation: 'copy' }
+    const result = await pasteInto(currentPath.value)
+    if (result) await refresh()
+    return result
+  }
+
+  /**
+   * 用系统默认程序打开文件，等价于资源管理器里双击。
+   * 目录不走这里——那是在本窗口内导航，不是交给系统打开。
+   */
+  async function openFile(path: string) {
+    try {
+      await shellApi.open(path)
+    } catch (e) {
+      setNotice(`打开失败：${(e as Error).message}`)
     }
-    refresh()
   }
 
   async function renameItem(path: string, newName: string) {
-    await fileApi.rename(path, newName)
-    refresh()
+    const result = await fileApi.rename(path, newName)
+    await refresh()
+    // refresh() clears the selection: reselect the renamed item so focus stays on it
+    if (items.value.some(item => item.path === result.new_path)) {
+      selectedPaths.value = new Set([result.new_path])
+    }
+    return result
   }
 
   async function createFolder(name?: string) {
     const result = await fileApi.mkdir(currentPath.value, name || 'New Folder')
     refresh()
+    // Set pending rename after refresh
+    setTimeout(() => {
+      pendingRenamePath.value = result.path
+    }, 100)
     return result
   }
 
@@ -195,43 +324,53 @@ export const useFileStore = defineStore('file', () => {
 
   return {
     currentPath, items, selectedPaths, selectedItems, viewMode,
-    sortOption, foldersFirst, filterText, loading, clipboard,
-    parentPath, pathParts, pendingRenamePath,
-    navigateTo, refresh, loadIcons, toggleSelect, selectAll, clearSelection,
-    setSort, setFoldersFirst, setFilter,
-    deleteSelected, copySelected, cutSelected, pasteToCurrentDir,
-    renameItem, createFolder, createFile,
+    sortOption, foldersFirst, filterText, loading, clipboard, canPaste,
+    pasting, notice, parentPath, pathParts, pendingRenamePath,
+    navigateTo, refresh, loadIcons, toggleSelect, selectRange, selectAll, clearSelection,
+    setSort, setFoldersFirst, setFilter, setNotice,
+    deleteSelected, copyPaths, cutPaths, copySelected, cutSelected,
+    clearClipboard, refreshClipboard, isCutPath, pasteInto, pasteToCurrentDir,
+    renameItem, createFolder, createFile, openFile,
   }
 })
 
 // ---- Navigation Store ----
 export const useNavStore = defineStore('nav', () => {
-  const history = ref<string[]>([])
+  const history = ref<NavEntry[]>([])
   const historyIndex = ref(-1)
 
   const canGoBack = computed(() => historyIndex.value > 0)
   const canGoForward = computed(() => historyIndex.value < history.value.length - 1)
 
-  function push(path: string) {
+  function push(path: string, filter: string = '') {
     // Trim forward history
     history.value = history.value.slice(0, historyIndex.value + 1)
-    history.value.push(path)
+    history.value.push({ path, filter })
     historyIndex.value = history.value.length - 1
   }
 
-  function goBack(): string | null {
+  /**
+   * Record the search text of the folder currently on screen. Typing a filter
+   * is not a navigation, so it updates the top entry instead of pushing one.
+   */
+  function updateCurrentFilter(filter: string) {
+    const entry = history.value[historyIndex.value]
+    if (entry) entry.filter = filter
+  }
+
+  function goBack(): NavEntry | null {
     if (!canGoBack.value) return null
     historyIndex.value--
     return history.value[historyIndex.value]
   }
 
-  function goForward(): string | null {
+  function goForward(): NavEntry | null {
     if (!canGoForward.value) return null
     historyIndex.value++
     return history.value[historyIndex.value]
   }
 
-  return { history, historyIndex, canGoBack, canGoForward, push, goBack, goForward }
+  return { history, historyIndex, canGoBack, canGoForward, push, updateCurrentFilter, goBack, goForward }
 })
 
 // ---- System Store ----
@@ -427,7 +566,7 @@ export const useDesktopStore = defineStore('desktop', () => {
   }
 
   async function renameItem(path: string, newName: string) {
-    await fileApi.rename(path, newName)
+    const result = await fileApi.rename(path, newName)
     // Update path in saved layout so backend can match it on future loads
     if (currentLayout.value) {
       const item = currentLayout.value.items.find(i => i.path === path)
@@ -441,6 +580,7 @@ export const useDesktopStore = defineStore('desktop', () => {
       }
     }
     await refreshDesktop()
+    return result.new_path
   }
 
   async function deleteItem(path: string) {

@@ -20,7 +20,7 @@ from api.files import files_bp
 from api.system import system_bp
 from api.shell import shell_bp
 from services.window_manager import WindowManager
-from hotkey.hotkey_hook import WinEHook
+from hotkey.tray_icon import TrayIcon
 
 
 def create_app() -> Flask:
@@ -213,17 +213,17 @@ def main():
     if is_dev or True:
         # Development: run Flask in background thread, use Vite dev server
         flask_thread = threading.Thread(
-            target=lambda: app.run(host='127.0.0.1', port=5000, debug=False, use_reloader=False),
+            target=lambda: app.run(host='127.0.0.1', port=6392, debug=False, use_reloader=False),
             daemon=True
         )
         flask_thread.start()
         url = get_dev_url()
-        print(f"[FileX] Dev mode: Flask on :5000, Frontend on {url}")
+        print(f"[FileX] Dev mode: Flask on :6392, Frontend on {url}")
     else:
         # Production: Flask serves built frontend
         url = get_prod_url(app)
         flask_thread = threading.Thread(
-            target=lambda: app.run(host='127.0.0.1', port=5000, debug=False, use_reloader=False),
+            target=lambda: app.run(host='127.0.0.1', port=6392, debug=False, use_reloader=False),
             daemon=True
         )
         flask_thread.start()
@@ -237,15 +237,18 @@ def main():
     # Pre-warm next window for fast opening
     window_mgr.prewarm_next()
     
-    # Start Win+E hotkey hook (keyboard library uses its own internal thread)
-    hook = WinEHook(on_trigger=window_mgr.show_prewarm_window)
-    hook.start()
-    
+    # Win+E 热钩子已停用：不再接管 Win 键，Win+E 交回系统资源管理器。
+    # 打开 FileX 的唯一入口改为下面的托盘图标双击。
+
+    # 触发路径：托盘图标双击 → show_prewarm_window
+    tray = TrayIcon(on_trigger=window_mgr.show_prewarm_window)
+    tray.start()
+
     # Start pywebview event loop on MAIN thread (blocking)
     try:
         webview.start(debug=is_dev)
     finally:
-        hook.stop()
+        tray.stop()
         print("[FileX] 已退出。", flush=True)
 
 

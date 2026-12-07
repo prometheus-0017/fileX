@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useFileStore } from '../../stores'
 import { shellApi } from '../../api'
+import { useTypeAhead } from '../../composables/useTypeAhead'
 import type { FileItem, SortOption, ViewMode } from '../../types'
 
 const props = defineProps<{
@@ -14,8 +15,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  select: [path: string, multi: boolean]
-  'select-all': []
   open: [item: FileItem]
   sort: [field: SortOption['field']]
   'toggle-folders-first': [val: boolean]
@@ -25,6 +24,8 @@ const emit = defineEmits<{
 
 const fileStore = useFileStore()
 const containerRef = ref<HTMLElement>()
+// Shift 连选的锚点：最后一次单击/Ctrl 单击选中的条目，对齐资源管理器行为
+const anchorPath = ref<string | null>(null)
 const renamingItem = ref<string | null>(null)
 const renameValue = ref('')
 const renameInputRef = ref<HTMLInputElement | null>(null)
@@ -32,9 +33,21 @@ function setRenameInputRef(el: any) {
   renameInputRef.value = el as HTMLInputElement | null
 }
 
-// Type-ahead search state
-let typeAheadBuffer = ''
-let typeAheadTimer: ReturnType<typeof setTimeout> | null = null
+// 按键定位：与桌面共用同一套 type-ahead 逻辑
+const typeAhead = useTypeAhead<FileItem>(
+  () => props.items,
+  (item) => item.name,
+  (item, idx) => {
+    fileStore.toggleSelect(item.path, false)
+    anchorPath.value = item.path
+    scrollItemIntoView(idx)
+  },
+)
+
+// 切换目录后锚点失效，重置掉
+watch(() => fileStore.currentPath, () => {
+  anchorPath.value = null
+})
 
 // Watch for pendingRenamePath from store
 watch(() => fileStore.pendingRenamePath, (newPath) => {
@@ -77,8 +90,35 @@ function isSelected(path: string): boolean {
   return props.selectedPaths.has(path)
 }
 
+// 被剪切的条目和资源管理器一样显示半透明，粘贴完成后自动恢复
+function isCut(path: string): boolean {
+  return fileStore.isCutPath(path)
+}
+
 function handleClick(item: FileItem, e: MouseEvent) {
-  emit('select', item.path, e.ctrlKey || e.metaKey)
+  if (e.shiftKey) {
+    // Shift：从锚点扩展选区到当前条目（锚点不变）
+    const anchor = anchorPath.value ?? lastSelectedPath() ?? item.path
+    fileStore.selectRange(anchor, item.path)
+  } else {
+    fileStore.toggleSelect(item.path, e.ctrlKey || e.metaKey)
+    anchorPath.value = item.path
+  }
+}
+
+/** 当前选中项中显示顺序最后的一个，作为 Shift 连选的默认锚点 */
+function lastSelectedPath(): string | null {
+  for (let i = props.items.length - 1; i >= 0; i--) {
+    if (props.selectedPaths.has(props.items[i].path)) return props.items[i].path
+  }
+  return null
+}
+
+/** 点击空白区域：取消所有选中（资源管理器行为） */
+function handleBackgroundClick(e: MouseEvent) {
+  if ((e.target as HTMLElement).closest('.detail-row, .icon-item, .list-item, .tile-item')) return
+  fileStore.clearSelection()
+  anchorPath.value = null
 }
 
 function handleDblClick(item: FileItem) {
@@ -89,7 +129,8 @@ function handleItemContextmenu(e: MouseEvent, item: FileItem) {
   e.preventDefault()
   e.stopPropagation()
   if (!isSelected(item.path)) {
-    emit('select', item.path, false)
+    fileStore.toggleSelect(item.path, false)
+    anchorPath.value = item.path
   }
   emit('contextmenu', e, item)
 }
@@ -103,10 +144,16 @@ function handleKeydown(e: KeyboardEvent) {
   // Ctrl+A: Select all
   if (e.ctrlKey && e.key === 'a') {
     e.preventDefault()
-    emit('select-all')
+    fileStore.selectAll()
     return
   }
-  
+
+  // 方向键 / Home / End：移动或扩展选区，和资源管理器一致
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+    handleArrowNav(e)
+    return
+  }
+
   // Delete: Delete selected
   if (e.key === 'Delete') {
     e.preventDefault()
@@ -186,10 +233,7 @@ function handleKeydown(e: KeyboardEvent) {
   if (e.key === 'Enter') {
     e.preventDefault()
     if (renamingItem.value) {
-      if (renameValue.value.trim()) {
-        fileStore.renameItem(renamingItem.value, renameValue.value.trim())
-      }
-      renamingItem.value = null
+      submitRename()
     } else {
       // Open selected item
       const selected = Array.from(props.selectedPaths)
@@ -203,34 +247,65 @@ function handleKeydown(e: KeyboardEvent) {
   
   // Escape: Cancel rename
   if (e.key === 'Escape' && renamingItem.value) {
-    renamingItem.value = null
+    cancelRename()
     return
   }
 
   // Type-ahead search: type letters to jump to matching file
-  if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key.length === 1) {
-    if (typeAheadTimer) clearTimeout(typeAheadTimer)
-    typeAheadBuffer += e.key.toLowerCase()
-    typeAheadTimer = setTimeout(() => {
-      typeAheadBuffer = ''
-      typeAheadTimer = null
-    }, 800)
-    // Find first item whose name starts with the buffer
-    const match = props.items.find(i => i.name.toLowerCase().startsWith(typeAheadBuffer))
-    if (match) {
-      emit('select', match.path, false)
-      // Scroll into view
-      const idx = props.items.indexOf(match)
-      if (idx >= 0) {
-        const container = containerRef.value
-        if (container) {
-          const rows = container.querySelectorAll('.detail-row, .icon-item, .list-item, .tile-item')
-          rows[idx]?.scrollIntoView({ block: 'nearest' })
-        }
-      }
-    }
-    return
+  typeAhead.handleKey(e)
+}
+
+// 图标/平铺视图是多列网格，需要算出列数才能正确响应上下方向键
+function gridCols(): number {
+  if (props.viewMode === 'detail' || props.viewMode === 'list') return 1
+  const container = containerRef.value
+  if (!container) return 1
+  const els = Array.from(container.querySelectorAll<HTMLElement>('.icon-item, .tile-item'))
+  if (els.length < 2) return 1
+  const top = els[0].offsetTop
+  for (let i = 1; i < els.length; i++) {
+    if (els[i].offsetTop !== top) return i
   }
+  return els.length
+}
+
+function handleArrowNav(e: KeyboardEvent) {
+  e.preventDefault()
+  const n = props.items.length
+  if (n === 0) return
+
+  const cols = gridCols()
+  let delta = 0
+  if (e.key === 'ArrowLeft') delta = -1
+  else if (e.key === 'ArrowRight') delta = 1
+  else if (e.key === 'ArrowUp') delta = -cols
+  else if (e.key === 'ArrowDown') delta = cols
+
+  const selected = props.items
+    .map((it, i) => (props.selectedPaths.has(it.path) ? i : -1))
+    .filter(i => i >= 0)
+
+  let target: number
+  if (e.key === 'Home' || e.key === 'End') {
+    target = e.key === 'Home' ? 0 : n - 1
+  } else if (selected.length === 0) {
+    // 无选中时：向下/右从第一项开始，向上/左从最后一项开始
+    target = delta < 0 ? n - 1 : 0
+  } else {
+    // 从选区边缘移动：向下/右从最后一项起，向上/左从第一项起
+    const base = delta < 0 ? selected[0] : selected[selected.length - 1]
+    target = Math.max(0, Math.min(n - 1, base + delta))
+  }
+
+  const item = props.items[target]
+  if (e.shiftKey) {
+    const anchor = anchorPath.value ?? lastSelectedPath() ?? item.path
+    fileStore.selectRange(anchor, item.path)
+  } else {
+    fileStore.toggleSelect(item.path, false)
+    anchorPath.value = item.path
+  }
+  scrollItemIntoView(target)
 }
 
 // View mode icons
@@ -254,11 +329,47 @@ function fallbackEmoji(item: FileItem): string {
   return item.isDir ? '📁' : '📄'
 }
 
-function handleRenameEnter() {
-  if (renameValue.value.trim() && renamingItem.value) {
-    fileStore.renameItem(renamingItem.value, renameValue.value.trim())
-  }
+function scrollItemIntoView(idx: number) {
+  const container = containerRef.value
+  if (!container || idx < 0) return
+  const rows = container.querySelectorAll('.detail-row, .icon-item, .list-item, .tile-item')
+  rows[idx]?.scrollIntoView({ block: 'nearest' })
+}
+
+/** Give keyboard focus back to the list and bring `path` into view. */
+async function focusItem(path: string) {
+  await nextTick()
+  containerRef.value?.focus()
+  scrollItemIntoView(props.items.findIndex(i => i.path === path))
+}
+
+function cancelRename() {
+  const path = renamingItem.value
   renamingItem.value = null
+  renameValue.value = ''
+  if (path) focusItem(path)
+}
+
+async function submitRename() {
+  const path = renamingItem.value
+  const newName = renameValue.value.trim()
+  renamingItem.value = null
+  renameValue.value = ''
+  if (!path) return
+  const item = props.items.find(i => i.path === path)
+  // Empty or unchanged name: no rename needed, only restore focus
+  if (!newName || (item && item.name === newName)) {
+    focusItem(path)
+    return
+  }
+  try {
+    const result = await fileStore.renameItem(path, newName)
+    // Store keeps the renamed item selected — follow it with focus
+    await focusItem(result.new_path)
+  } catch (e) {
+    console.error('Rename error:', e)
+    await focusItem(path)
+  }
 }
 </script>
 
@@ -296,7 +407,7 @@ function handleRenameEnter() {
     <div v-if="loading" class="loading">Loading...</div>
 
     <!-- Detail View -->
-    <div v-else-if="viewMode === 'detail'" class="detail-view">
+    <div v-else-if="viewMode === 'detail'" class="detail-view" @click.self="handleBackgroundClick">
       <div class="detail-header">
         <div class="col-name" @click="emit('sort', 'name')">Name{{ sortArrow('name') }}</div>
         <div class="col-date" @click="emit('sort', 'modified')">Date modified{{ sortArrow('modified') }}</div>
@@ -307,7 +418,7 @@ function handleRenameEnter() {
         v-for="item in items"
         :key="item.path"
         class="detail-row"
-        :class="{ selected: isSelected(item.path) }"
+        :class="{ selected: isSelected(item.path), cut: isCut(item.path) }"
         @click="handleClick(item, $event)"
         @dblclick="handleDblClick(item)"
         @contextmenu="handleItemContextmenu($event, item)"
@@ -320,9 +431,10 @@ function handleRenameEnter() {
               :ref="setRenameInputRef"
               class="rename-input"
               v-model="renameValue"
-              @keydown.enter.stop="handleRenameEnter"
-              @keydown.escape.stop="renamingItem = null"
+              @keydown.enter.stop="submitRename"
+              @keydown.escape.stop="cancelRename"
               @click.stop
+              @dblclick.stop
             />
           </span>
           <span v-else>{{ item.name }}</span>
@@ -334,12 +446,12 @@ function handleRenameEnter() {
     </div>
 
     <!-- Icon View -->
-    <div v-else-if="viewMode === 'icon'" class="icon-view">
+    <div v-else-if="viewMode === 'icon'" class="icon-view" @click.self="handleBackgroundClick">
       <div
         v-for="item in items"
         :key="item.path"
         class="icon-item"
-        :class="{ selected: isSelected(item.path) }"
+        :class="{ selected: isSelected(item.path), cut: isCut(item.path) }"
         @click="handleClick(item, $event)"
         @dblclick="handleDblClick(item)"
         @contextmenu="handleItemContextmenu($event, item)"
@@ -353,12 +465,12 @@ function handleRenameEnter() {
     </div>
 
     <!-- List View -->
-    <div v-else-if="viewMode === 'list'" class="list-view">
+    <div v-else-if="viewMode === 'list'" class="list-view" @click.self="handleBackgroundClick">
       <div
         v-for="item in items"
         :key="item.path"
         class="list-item"
-        :class="{ selected: isSelected(item.path) }"
+        :class="{ selected: isSelected(item.path), cut: isCut(item.path) }"
         @click="handleClick(item, $event)"
         @dblclick="handleDblClick(item)"
         @contextmenu="handleItemContextmenu($event, item)"
@@ -370,12 +482,12 @@ function handleRenameEnter() {
     </div>
 
     <!-- Tile View -->
-    <div v-else-if="viewMode === 'tile'" class="tile-view">
+    <div v-else-if="viewMode === 'tile'" class="tile-view" @click.self="handleBackgroundClick">
       <div
         v-for="item in items"
         :key="item.path"
         class="tile-item"
-        :class="{ selected: isSelected(item.path) }"
+        :class="{ selected: isSelected(item.path), cut: isCut(item.path) }"
         @click="handleClick(item, $event)"
         @dblclick="handleDblClick(item)"
         @contextmenu="handleItemContextmenu($event, item)"
@@ -392,7 +504,7 @@ function handleRenameEnter() {
     </div>
 
     <!-- Empty state -->
-    <div v-if="!loading && items.length === 0" class="empty-state">
+    <div v-if="!loading && items.length === 0" class="empty-state" @click.self="handleBackgroundClick">
       This folder is empty
     </div>
   </div>
@@ -489,6 +601,12 @@ function handleRenameEnter() {
 }
 .detail-row:hover { background: #2a2d2e; }
 .detail-row.selected { background: #094771; color: #fff; }
+
+/* 剪切待粘贴：半透明幽灵态 */
+.detail-row.cut,
+.icon-item.cut,
+.list-item.cut,
+.tile-item.cut { opacity: 0.45; }
 
 .col-name { flex: 3; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
 .col-date { flex: 2; color: #999; font-size: 12px; }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
-import { useFileStore } from '../../stores'
+import { useFileStore, useDesktopStore } from '../../stores'
 import { shellApi } from '../../api'
 import type { FileItem, ViewMode } from '../../types'
 
@@ -9,6 +9,8 @@ const props = defineProps<{
   y: number
   target: FileItem | null
   isBackground: boolean
+  /** 粘贴目标目录（列表当前目录或桌面文件夹） */
+  destination?: string
 }>()
 
 const emit = defineEmits<{
@@ -17,7 +19,21 @@ const emit = defineEmits<{
 }>()
 
 const fileStore = useFileStore()
+const desktopStore = useDesktopStore()
 const menuRef = ref<HTMLElement>()
+
+/** 内联编辑的大小上限，与后端 MAX_INLINE_EDIT_BYTES 一致。 */
+const MAX_INLINE_EDIT_BYTES = 1024 * 1024
+
+/**
+ * “编辑”只给文件。大小已知且超过 1MB 直接不给（走“打开”）；
+ * 桌面项没有 size 字段，交给后端兜底，超限时 App 会回退到默认程序。
+ */
+const canEdit = computed(() => {
+  const t = props.target
+  if (!t || isFolder(t)) return false
+  return typeof t.size !== 'number' || t.size < MAX_INLINE_EDIT_BYTES
+})
 
 // Adjust position to stay within viewport
 const menuStyle = computed(() => {
@@ -50,7 +66,7 @@ const menuItems = computed(() => {
         { label: 'Size', action: 'sort-size' },
       ]},
       { type: 'separator' as const },
-      { label: 'Paste', shortcut: 'Ctrl+V', action: 'paste', disabled: fileStore.clipboard.paths.length === 0 },
+      { label: pasteLabel.value, shortcut: 'Ctrl+V', action: 'paste', disabled: !fileStore.canPaste },
       { type: 'separator' as const },
       { label: 'New folder', shortcut: 'Ctrl+Shift+N', action: 'new-folder' },
       { label: 'New file', action: 'new-file' },
@@ -62,10 +78,12 @@ const menuItems = computed(() => {
   // File context menu
   const items: any[] = [
     { label: 'Open', action: 'open', bold: true },
+    // 'edit' 不在下面的 switch 里，由 default 分支 emit 给父组件处理（弹窗在 App）
+    ...(canEdit.value ? [{ label: 'Edit', action: 'edit' }] : []),
     { type: 'separator' as const },
     { label: 'Cut', shortcut: 'Ctrl+X', action: 'cut' },
     { label: 'Copy', shortcut: 'Ctrl+C', action: 'copy' },
-    { label: 'Paste', shortcut: 'Ctrl+V', action: 'paste', disabled: fileStore.clipboard.paths.length === 0 },
+    { label: pasteLabel.value, shortcut: 'Ctrl+V', action: 'paste', disabled: !fileStore.canPaste },
     { type: 'separator' as const },
     { label: 'Rename', shortcut: 'F2', action: 'rename' },
     { label: 'Delete', shortcut: 'Del', action: 'delete' },
@@ -78,25 +96,56 @@ const menuItems = computed(() => {
 
 const activeSubmenu = ref<string | null>(null)
 
+// 剪贴板内容来自系统，所以标题顺便提示一下项数，与资源管理器一致
+const pasteLabel = computed(() => {
+  if (!fileStore.canPaste) return 'Paste'
+  const count = fileStore.clipboard.count
+  return count > 1 ? `Paste ${count} items` : 'Paste'
+})
+
+/** 右键目标优先，没目标时面向当前选中项——和 Explorer 一样。 */
+function clipboardPaths(): string[] {
+  if (props.target) return [props.target.path]
+  return Array.from(fileStore.selectedPaths)
+}
+
+/** 菜单目标可能来自列表（isDir）也可能来自桌面图标（is_dir）。 */
+function isFolder(target: FileItem | null): boolean {
+  if (!target) return false
+  return target.isDir ?? (target as unknown as { is_dir?: boolean }).is_dir ?? false
+}
+
+async function handlePaste() {
+  const destination = props.destination
+  if (!destination) return
+
+  if (desktopStore.currentFolder && destination === desktopStore.currentFolder) {
+    await fileStore.pasteInto(destination)
+    await desktopStore.refreshDesktop()
+  } else {
+    await fileStore.pasteToCurrentDir()
+  }
+}
+
 function handleAction(action: string) {
   switch (action) {
     case 'open':
       if (props.target) {
-        if (props.target.isDir) {
+        if (isFolder(props.target)) {
           emit('action', 'navigate', props.target)
         } else {
-          shellApi.open(props.target.path)
+          fileStore.openFile(props.target.path)
         }
       }
       break
     case 'cut':
-      fileStore.cutSelected()
+      fileStore.cutPaths(clipboardPaths())
       break
     case 'copy':
-      fileStore.copySelected()
+      fileStore.copyPaths(clipboardPaths())
       break
     case 'paste':
-      fileStore.pasteToCurrentDir()
+      handlePaste()
       break
     case 'rename':
       // Handled by FileList F2

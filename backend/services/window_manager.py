@@ -31,10 +31,17 @@ class WindowManager:
         self._window_counter += 1
         return f'filex-{self._window_counter}'
 
+    def _get_screen_size(self) -> tuple[int, int]:
+        """Get primary screen resolution via Win32 API."""
+        user32 = ctypes.windll.user32
+        SM_CXSCREEN = 0
+        SM_CYSCREEN = 1
+        return user32.GetSystemMetrics(SM_CXSCREEN), user32.GetSystemMetrics(SM_CYSCREEN)
+
     def create_window(self, hidden: bool = False) -> webview.Window:
-        """Create a new window."""
+        """Create a new window, maximized on show."""
         window_id = self._next_window_id()
-        
+
         window = webview.create_window(
             title='FileX',
             url=self.url,
@@ -45,12 +52,15 @@ class WindowManager:
             resizable=True,
             text_select=True,
         )
-        
+
+        # Maximize automatically once the window is shown
+        window.events.shown += lambda: window.maximize()
+
         self._windows[window_id] = window
-        
+
         # Register close event
         window.events.closed += lambda: self._on_window_closed(window_id)
-        
+
         return window
 
     def _on_window_closed(self, window_id: str):
@@ -66,8 +76,8 @@ class WindowManager:
                 return  # Already pre-warming
         
         window_id = self._next_window_id()
-        
-        # Create hidden window
+
+        # Create hidden window; will maximize when shown
         window = webview.create_window(
             title='FileX (pre-warming)',
             url=self.url,
@@ -76,6 +86,8 @@ class WindowManager:
             hidden=True,
             resizable=True,
         )
+
+        window.events.shown += lambda: window.maximize()
         
         self._prewarm_window = window
         self._windows[window_id] = window
