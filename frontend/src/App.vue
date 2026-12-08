@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { StellarWindow, createWindowForResult } from 'stellarwindowmanager'
 import { useFileStore, useNavStore, useSystemStore, useDesktopStore } from './stores'
 import NavBar from './components/navbar/NavBar.vue'
 import SideBar from './components/sidebar/SideBar.vue'
 import FileList from './components/filelist/FileList.vue'
 import DesktopView from './components/desktop/DesktopView.vue'
 import ContextMenu from './components/contextmenu/ContextMenu.vue'
-import { fileApi, shellApi } from './api'
+import EditorWindow from './components/editor/EditorWindow.vue'
+import { shellApi } from './api'
 import type { FileItem } from './types'
 
 const fileStore = useFileStore()
@@ -18,13 +20,35 @@ const showDesktop = ref(true)
 const sidebarCollapsed = ref(false)
 const contextMenu = ref({ visible: false, x: 0, y: 0, target: null as any, isBackground: true })
 
-// 文本框弹窗：新建和“右键编辑”共用同一个，只多一个写入目标
+// 文本编辑窗口：新建和“右键编辑”共用同一个，外壳来自 stellarwindowmanager
 const MAX_INLINE_EDIT_BYTES = 1024 * 1024
-const showFileModal = ref(false)
-const fileModalContent = ref('')
-const fileModalMode = ref<'new' | 'edit'>('new')
-/** 编辑模式下的目标文件，encoding 用后端读回来的，保存时原样写回 */
-const fileModalTarget = ref<{ path: string; encoding: string } | null>(null)
+const EDITOR_SIZE = { width: 720, height: 460 }
+
+/** EditorWindow 保存成功后回传的路径，Promise 拿到 null 就是用户取消 */
+interface EditorResult {
+  path: string
+}
+
+/**
+ * 弹一个编辑窗口并等它关掉：外面只递 path（新建时递落点目录），
+ * 读内容、写盘、encoding 都是窗口自己的事。
+ */
+function openEditorWindow(options: {
+  title: string
+  path?: string
+  directory?: string
+}): Promise<EditorResult | null> {
+  const { width, height } = EDITOR_SIZE
+  return createWindowForResult({
+    title: options.title,
+    component: EditorWindow,
+    args: { path: options.path, directory: options.directory },
+    width,
+    height,
+    x: Math.max(16, Math.round((window.innerWidth - width) / 2)),
+    y: Math.max(16, Math.round((window.innerHeight - height) / 2.5)),
+  }) as Promise<EditorResult | null>
+}
 
 /** 粘贴目标：当前看的是桌面就粘到桌面文件夹，否则是当前列表目录。 */
 const pasteDestination = computed(() =>
@@ -145,16 +169,20 @@ async function handleCommand(cmd: string) {
   }
 }
 
-function handleNewFile() {
-  fileModalMode.value = 'new'
-  fileModalTarget.value = null
-  fileModalContent.value = ''
-  showFileModal.value = true
+/** 新建：窗口自己把文件写进当前目录，这里只负责刷视图、把它送进重命名。 */
+async function handleNewFile() {
+  const result = await openEditorWindow({ title: 'New File', directory: fileStore.currentPath })
+  if (!result) return
+  showDesktop.value = false
+  await fileStore.refresh()
+  // 列表刷完了条目就在里面，直接接上重命名
+  fileStore.pendingRenamePath = result.path
 }
 
 /**
- * 右键“编辑”：<1MB 的文件读回文本，复用新建文件那个输入框。
- * 超限、二进制、读失败都只弹 notice，不顺手调起默认程序——
+ * 右键“编辑”：只把 path 交给窗口，读内容、写回都在窗口里做。
+ * 已知超过 1MB 的先挡住，不开窗；桌面项没有 size，那部分由窗口里的读取失败兜底。
+ * 二进制、读失败都只提示，不顺手调起默认程序——
  * 那相当于替用户执行一个 exe。
  */
 async function handleEditFile(target: FileItem) {
@@ -162,53 +190,11 @@ async function handleEditFile(target: FileItem) {
     fileStore.setNotice('文件超过 1MB，不适合内联编辑，请用“打开”')
     return
   }
-  try {
-    const file = await fileApi.readFile(target.path)
-    if (file.binary) {
-      fileStore.setNotice(`${target.name} 是二进制文件，不能用文本编辑`)
-      return
-    }
-    fileModalMode.value = 'edit'
-    fileModalTarget.value = { path: file.path, encoding: file.encoding }
-    fileModalContent.value = file.content
-    showFileModal.value = true
-  } catch (e) {
-    fileStore.setNotice(`编辑失败：${(e as Error).message}`)
-  }
-}
-
-async function handleSaveNewFile() {
-  try {
-    await fileStore.createFile('New File.txt', fileModalContent.value)
-    showFileModal.value = false
-    showDesktop.value = false
-  } catch (e) {
-    console.error('Create file error:', e)
-  }
-}
-
-/** 保存：编辑模式写回原文件，新建模式走原来的创建流程。 */
-async function handleSaveModal() {
-  const target = fileModalTarget.value
-  if (fileModalMode.value !== 'edit' || !target) {
-    await handleSaveNewFile()
-    return
-  }
-  try {
-    await fileApi.writeFile(target.path, fileModalContent.value, target.encoding)
-    showFileModal.value = false
-    fileModalTarget.value = null
-    // 刷新一下，让大小/修改时间跟上；桌面和列表两套视图都要顾到
-    if (showDesktop.value) await desktopStore.refreshDesktop()
-    else await fileStore.refresh()
-  } catch (e) {
-    fileStore.setNotice(`保存失败：${(e as Error).message}`)
-  }
-}
-
-function handleCancelModal() {
-  showFileModal.value = false
-  fileModalTarget.value = null
+  const result = await openEditorWindow({ title: `Edit - ${baseName(target.path)}`, path: target.path })
+  if (!result) return
+  // 刷新一下，让大小/修改时间跟上；桌面和列表两套视图都要顾到
+  if (showDesktop.value) await desktopStore.refreshDesktop()
+  else await fileStore.refresh()
 }
 
 /** 弹窗标题只显示文件名，完整路径太长。 */
@@ -283,30 +269,14 @@ function baseName(path?: string): string {
       </div>
     </transition>
 
-    <!-- 文本框弹窗：新建 / 编辑共用 -->
-    <div v-if="showFileModal" class="modal-overlay" @click.self="handleCancelModal">
-      <div class="modal-content">
-        <div class="modal-header">
-          <span>{{ fileModalMode === 'edit' ? `Edit - ${baseName(fileModalTarget?.path)}` : 'New File' }}</span>
-          <button class="modal-close" @click="handleCancelModal">×</button>
-        </div>
-        <textarea
-          class="modal-textarea"
-          v-model="fileModalContent"
-          placeholder="Enter file content..."
-          autofocus
-        ></textarea>
-        <div class="modal-footer">
-          <button class="modal-btn cancel" @click="handleCancelModal">Cancel</button>
-          <button class="modal-btn save" @click="handleSaveModal">Save</button>
-        </div>
-      </div>
-    </div>
+    <!-- 文本编辑窗口：外壳（标题栏/拖动/缩放/层级）由 stellarwindowmanager 接管 -->
+    <StellarWindow />
   </div>
 </template>
 
 <style scoped>
 .app-container {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
@@ -347,102 +317,4 @@ function baseName(path?: string): string {
 .toast-fade-leave-active { transition: opacity 0.15s ease; }
 .toast-fade-enter-from,
 .toast-fade-leave-to { opacity: 0; }
-
-.modal-overlay {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 2000;
-}
-
-.modal-content {
-  background: #2d2d2d;
-  border: 1px solid #3e3e3e;
-  border-radius: 8px;
-  width: 600px;
-  max-width: 90vw;
-  max-height: 80vh;
-  display: flex;
-  flex-direction: column;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-}
-
-.modal-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  border-bottom: 1px solid #3e3e3e;
-  font-size: 14px;
-  font-weight: 600;
-  color: #ccc;
-}
-
-.modal-close {
-  background: none;
-  border: none;
-  color: #888;
-  font-size: 20px;
-  cursor: pointer;
-  padding: 0;
-  width: 24px;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 4px;
-}
-.modal-close:hover {
-  background: #3e3e3e;
-  color: #fff;
-}
-
-.modal-textarea {
-  flex: 1;
-  min-height: 300px;
-  background: #1e1e1e;
-  border: none;
-  color: #ccc;
-  font-family: 'Consolas', 'Courier New', monospace;
-  font-size: 13px;
-  padding: 12px;
-  resize: none;
-  outline: none;
-}
-
-.modal-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 16px;
-  border-top: 1px solid #3e3e3e;
-}
-
-.modal-btn {
-  padding: 6px 16px;
-  border: none;
-  border-radius: 4px;
-  font-size: 13px;
-  cursor: pointer;
-}
-.modal-btn.cancel {
-  background: #3e3e3e;
-  color: #ccc;
-}
-.modal-btn.cancel:hover {
-  background: #4e4e4e;
-}
-.modal-btn.save {
-  background: #0078d4;
-  color: #fff;
-}
-.modal-btn.save:hover {
-  background: #106ebe;
-}
 </style>

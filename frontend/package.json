@@ -12,6 +12,7 @@
     "@vue/devtools-api": "^8.1.5",
     "@vueuse/core": "^14.3.0",
     "pinia": "^4.0.2",
+    "stellarwindowmanager": "link:../../../stallarCode/stellarWindowManager",
     "vue": "^3.5.39"
   },
   "devDependencies": {
